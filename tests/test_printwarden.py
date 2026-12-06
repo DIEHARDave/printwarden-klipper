@@ -1,6 +1,7 @@
 """Tests for printwarden.py with small stand-ins for Klipper's objects."""
 
 import ast
+import shlex
 import json
 import os
 import sys
@@ -79,7 +80,8 @@ class FakeGcode:
         self.scripts.append(script)
         name, _, raw = script.partition(" ")
         if name in self.commands and "PRINT_FILE" in name:
-            params = dict((k, v.strip('"')) for k, v in (p.split("=", 1) for p in raw.split(" ")))
+            # Klipper splits extended parameters like a shell (quotes kept together)
+            params = dict(p.split("=", 1) for p in shlex.split(raw))
             self.commands[name](FakeGcmd(_raw=raw, **params))
             return
         if not script.startswith("SAVE_VARIABLE"):
@@ -501,3 +503,48 @@ def test_hello_retries_after_failure(tmp_path):
     assert printer.reactor.timers == []
     printer.reactor.run_callbacks(wait=6)
     assert pw.server_ok is False and len(printer.reactor.timers) == 1
+
+
+# --- Snapmaker U1: Snapmaker Orca and the app start with SDCARD_PRINT_FILE_WITH_PARAMETERS ---
+
+U1_PARAMS = ('FILENAME="Mario.gcode" BED_LEVEL="0" FLOW_CALIBRATE="1"'
+             " MAP_TABLE=\"[[0, 2], [1, 3], [5, 0]]\" FILAMENT_TYPE=\"['PLA', 'PLA']\"")
+
+
+def u1_ready(tmp_path, options):
+    printer, pw = make(tmp_path, options)
+    started = []
+    printer.u1_started = started
+    printer.gcode.commands["SDCARD_PRINT_FILE_WITH_PARAMETERS"] = lambda g: started.append(
+        g.get_command_parameters())
+    printer.fire("klippy:ready")
+    printer.reactor.run_callbacks(wait=4)
+    Handler.received.clear()
+    return printer, pw
+
+
+def u1_start(printer):
+    params = dict(p.split("=", 1) for p in shlex.split(U1_PARAMS))
+    printer.gcode.commands["SDCARD_PRINT_FILE_WITH_PARAMETERS"](FakeGcmd(_raw=U1_PARAMS, **params))
+    return params
+
+
+def test_u1_params_start_held_then_started_as_sent(tmp_path, server):
+    Handler.gate = {"action": "pause", "result": "not_clear"}
+    printer, pw = u1_ready(tmp_path, {"server": server})
+    params = u1_start(printer)
+    path, body = Handler.received[-1]
+    assert path == "/api/plugin/gate" and body["file"] == "Mario.gcode"
+    assert pw.gate == "held" and printer.u1_started == []
+    assert pw._held == "SDCARD_PRINT_FILE_WITH_PARAMETERS " + U1_PARAMS
+    printer.gcode.commands["RESUME"](FakeGcmd())
+    # Every parameter comes back as Snapmaker Orca sent it (lists with spaces too)
+    assert printer.u1_started == [params] and params["MAP_TABLE"] == "[[0, 2], [1, 3], [5, 0]]"
+    assert len(Handler.received) == 1 and pw.gate == "idle"
+
+
+def test_u1_params_start_clear(tmp_path, server):
+    Handler.gate = {"action": "continue", "result": "clear"}
+    printer, pw = u1_ready(tmp_path, {"server": server})
+    params = u1_start(printer)
+    assert printer.u1_started == [params] and len(Handler.received) == 1 and pw._starting == 0

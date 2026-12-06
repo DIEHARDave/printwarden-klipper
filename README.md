@@ -34,6 +34,11 @@ through `SDCARD_PRINT_FILE` (every print Moonraker starts: Fluidd,
 Mainsail, HelixScreen, OrcaSlicer upload-and-print). On Zmod, Moonraker's
 print start runs `_ZSDCARD_PRINT_FILE` first, which homes for the IFS color
 map before it runs `SDCARD_PRINT_FILE`, so the check runs there, before it.
+That also covers Flashforge's own senders (Flash Studio, OrcaSlicer's
+Flashforge host type), which reach Klipper through Zmod's orca_ff service.
+On the Snapmaker U1, Snapmaker Orca and the Snapmaker app start prints with
+`SDCARD_PRINT_FILE_WITH_PARAMETERS`; the check runs there too, and a held
+print starts later with every parameter as sent.
 
 ## Install
 
@@ -93,7 +98,27 @@ The installer links the module, adds `[include printwarden.cfg]` to
 update entry to Software Updates and restarts Moonraker and Klipper. Other
 paths: set `PRINTER_DATA=...` and `KLIPPER_DIR=...` before the command.
 
-The Snapmaker U1 follows.
+### Snapmaker U1 (paxx12's Extended Firmware)
+
+The U1 has no git and no Software Updates entry. Over SSH, as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DIEHARDave/printwarden-klipper/main/snapmaker_u1/update.sh   | REPO_DIR=/oem/printer_data/printwarden-klipper bash -s main
+```
+
+It downloads the plugin to `/oem/printer_data/printwarden-klipper`, links
+the module into Klipper, links `printwarden.cfg` into `extended/klipper/`
+and restarts Klipper. It also creates `/oem/.debug`, which keeps the root
+overlay (and the module link) across reboots. A firmware update removes
+the link: run `snapmaker_u1/install.sh` again afterwards.
+
+To update: `bash /oem/printer_data/printwarden-klipper/snapmaker_u1/update.sh`
+(the newest release, or `main` while there is none). To remove it:
+`bash /oem/printer_data/printwarden-klipper/snapmaker_u1/uninstall.sh`.
+
+The U1 has no `[save_variables]`, so settings go in `printwarden.json` with
+the pairing. Options of your own go in a `[printwarden]` section in
+`extended/klipper/printwarden_user.cfg`.
 
 ## Pairing
 

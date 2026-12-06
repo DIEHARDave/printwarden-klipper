@@ -44,9 +44,12 @@ GATE_POLL = 0.1          # seconds between checks for the server's answer
 HELLO_RETRY = 60.0       # seconds before saying hello again after a failure
 # Print start commands, outermost first. Zmod: Moonraker's print start runs
 # _ZSDCARD_PRINT_FILE (MD5 check, IFS color map, homing), which later runs
-# SDCARD_PRINT_FILE (more homing, then Klipper's). The first one that runs asks
-# the server; the ones it runs in turn pass straight through.
-START_COMMANDS = ("_ZSDCARD_PRINT_FILE", "SDCARD_PRINT_FILE")
+# SDCARD_PRINT_FILE (more homing, then Klipper's). Snapmaker U1: Snapmaker
+# Orca, the Snapmaker app and Moonraker's start_print_advanced start with
+# SDCARD_PRINT_FILE_WITH_PARAMETERS (tool map, flow calibration, filament
+# info). The first one that runs asks the server; the ones it runs in turn
+# pass straight through.
+START_COMMANDS = ("_ZSDCARD_PRINT_FILE", "SDCARD_PRINT_FILE_WITH_PARAMETERS", "SDCARD_PRINT_FILE")
 PROMPT_TITLE = "PrintWarden"
 
 
