@@ -39,6 +39,9 @@ class FakeReactor:
         self.timers.append(cb)
         return cb
 
+    def unregister_timer(self, timer):
+        self.timers.remove(timer)
+
     def register_async_callback(self, cb):
         self.callbacks.append(cb)
 
@@ -74,10 +77,10 @@ class FakeGcode:
 
     def run_script_from_command(self, script):
         self.scripts.append(script)
-        if script.startswith("SDCARD_PRINT_FILE "):
-            raw = script[len("SDCARD_PRINT_FILE "):]
+        name, _, raw = script.partition(" ")
+        if name in self.commands and "PRINT_FILE" in name:
             params = dict((k, v.strip('"')) for k, v in (p.split("=", 1) for p in raw.split(" ")))
-            self.commands["SDCARD_PRINT_FILE"](FakeGcmd(_raw=raw, **params))
+            self.commands[name](FakeGcmd(_raw=raw, **params))
             return
         if not script.startswith("SAVE_VARIABLE"):
             return
@@ -445,3 +448,56 @@ def test_gate_timeout(tmp_path, server):
     g = start(printer)
     assert printer.started == ["cube.gcode"] and pw.gate_result == "unreachable"
     assert "could not be reached" in g.responses[-1]
+
+
+# --- Zmod: the print start runs _ZSDCARD_PRINT_FILE, which runs SDCARD_PRINT_FILE ---
+
+def zmod_ready(tmp_path, options):
+    printer, pw = make(tmp_path, options)
+    homed = []
+    printer.homed = homed
+
+    def zsdcard(g):
+        homed.append(g.get("FILENAME"))      # Zmod homes here (IFS color map)
+        printer.gcode.commands["SDCARD_PRINT_FILE"](FakeGcmd(FILENAME=g.get("FILENAME")))
+    printer.gcode.commands["_ZSDCARD_PRINT_FILE"] = zsdcard
+    printer.fire("klippy:ready")
+    printer.reactor.run_callbacks(wait=4)
+    Handler.received.clear()
+    return printer, pw
+
+
+def test_zmod_gate_on_outermost_start(tmp_path, server):
+    Handler.gate = {"action": "pause", "result": "not_clear"}
+    printer, pw = zmod_ready(tmp_path, {"server": server})
+    printer.gcode.commands["_ZSDCARD_PRINT_FILE"](FakeGcmd(FILENAME="cube.gcode"))
+    # Held before Zmod's macro homed anything
+    assert pw.gate == "held" and printer.homed == [] and printer.started == []
+    assert pw._held.startswith("_ZSDCARD_PRINT_FILE ") and "cube.gcode" in pw._held
+    assert len(Handler.received) == 1
+    pw.cmd_PRINTWARDEN_BED_OK(FakeGcmd())
+    # Released: the whole chain runs, the inner SDCARD_PRINT_FILE isn't asked again
+    assert printer.homed == ["cube.gcode"] and printer.started == ["cube.gcode"]
+    assert len(Handler.received) == 1 and pw.gate == "idle" and pw._starting == 0
+
+
+def test_zmod_clear_asks_once(tmp_path, server):
+    Handler.gate = {"action": "continue", "result": "clear"}
+    printer, pw = zmod_ready(tmp_path, {"server": server})
+    printer.gcode.commands["_ZSDCARD_PRINT_FILE"](FakeGcmd(FILENAME="cube.gcode"))
+    assert printer.started == ["cube.gcode"] and len(Handler.received) == 1
+    assert pw._starting == 0
+    # A later plain SDCARD_PRINT_FILE is checked again
+    start(printer, "two.gcode")
+    assert len(Handler.received) == 2
+
+
+def test_hello_retries_after_failure(tmp_path):
+    printer, pw = make(tmp_path, {"server": "http://127.0.0.1:9"})
+    printer.fire("klippy:ready")
+    printer.reactor.run_callbacks(wait=6)
+    assert pw.server_ok is False and len(printer.reactor.timers) == 1
+    printer.reactor.timers[0](0)                 # the retry fires
+    assert printer.reactor.timers == []
+    printer.reactor.run_callbacks(wait=6)
+    assert pw.server_ok is False and len(printer.reactor.timers) == 1

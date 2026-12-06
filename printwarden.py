@@ -41,6 +41,12 @@ NAME_RE = re.compile(r"^[\w][\w .-]{0,62}$")
 URL_RE = re.compile(r"^https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?$")
 HELLO_TIMEOUT = 5.0
 GATE_POLL = 0.1          # seconds between checks for the server's answer
+HELLO_RETRY = 60.0       # seconds before saying hello again after a failure
+# Print start commands, outermost first. Zmod: Moonraker's print start runs
+# _ZSDCARD_PRINT_FILE (MD5 check, IFS color map, homing), which later runs
+# SDCARD_PRINT_FILE (more homing, then Klipper's). The first one that runs asks
+# the server; the ones it runs in turn pass straight through.
+START_COMMANDS = ("_ZSDCARD_PRINT_FILE", "SDCARD_PRINT_FILE")
 PROMPT_TITLE = "PrintWarden"
 
 
@@ -97,9 +103,11 @@ class PrintWarden:
         self.gate_message = ""
         self.gate_result = ""
         self.gate_since = 0.0
-        self._held = None          # the SDCARD_PRINT_FILE line being held
+        self._held = None          # the print start line being held
         self._skip_next = False
-        self._orig_print_file = None
+        self._starting = 0         # > 0 while a checked or released start runs
+        self._orig_start = {}      # start command -> the handler it replaced
+        self._hello_timer = None
         self._orig_resume = None
         self._hello_lock = threading.Lock()
 
@@ -190,20 +198,23 @@ class PrintWarden:
         self.hello()
 
     def _wrap_commands(self):
-        """Wrap the print start and RESUME, whatever registered them (Klipper, or a
-        firmware macro that renamed Klipper's): every print Moonraker starts goes
-        through SDCARD_PRINT_FILE, before anything heats or moves."""
+        """Wrap the print start commands (START_COMMANDS) and RESUME, whatever
+        registered them (Klipper, or a firmware macro that renamed Klipper's):
+        every print Moonraker starts goes through one of them, before anything
+        heats or moves."""
         handlers = getattr(self.gcode, "ready_gcode_handlers", {})
-        if "SDCARD_PRINT_FILE" in handlers and self._orig_print_file is None:
-            self._orig_print_file = self.gcode.register_command("SDCARD_PRINT_FILE", None)
-            self.gcode.register_command("SDCARD_PRINT_FILE", self.cmd_SDCARD_PRINT_FILE,
-                                        desc="Start a print; PrintWarden checks the bed first")
+        for name in START_COMMANDS:
+            if name in handlers and name not in self._orig_start:
+                self._orig_start[name] = self.gcode.register_command(name, None)
+                self.gcode.register_command(
+                    name, lambda gcmd, name=name: self.cmd_print_start(name, gcmd),
+                    desc="Start a print; PrintWarden checks the bed first")
         if "RESUME" in handlers and self._orig_resume is None:
             self._orig_resume = self.gcode.register_command("RESUME", None)
             self.gcode.register_command("RESUME", self.cmd_RESUME,
                                         desc="Resume the print (or start the one PrintWarden"
                                              " is holding)")
-        if self._orig_print_file is None:
+        if not self._orig_start:
             logging.warning("printwarden: no SDCARD_PRINT_FILE: no bed check at print start")
 
     # --- talking to the server ---
@@ -268,6 +279,17 @@ class PrintWarden:
                     logging.warning("printwarden: could not save %s: %s", self.state_path, e)
         else:
             logging.warning("printwarden: server %s could not be reached: %s", self.server, err)
+            # Often the network isn't up yet when Klipper starts: try again.
+            if self._hello_timer is None and self.server:
+                self._hello_timer = self.reactor.register_timer(
+                    self._hello_again, self.reactor.monotonic() + HELLO_RETRY)
+
+    def _hello_again(self, eventtime):
+        self.reactor.unregister_timer(self._hello_timer)
+        self._hello_timer = None
+        if not self.server_ok:
+            self.hello()
+        return self.reactor.NEVER
 
     # --- bed check at print start ---
 
@@ -292,14 +314,26 @@ class PrintWarden:
             self.reactor.pause(now + GATE_POLL)
         return box["r"]
 
-    def cmd_SDCARD_PRINT_FILE(self, gcmd):
+    def _run_start(self, name, gcmd):
+        """Run the start command it replaced; start commands it runs in turn pass
+        through without a second check."""
+        self._starting += 1
+        try:
+            self._orig_start[name](gcmd)
+        finally:
+            self._starting -= 1
+
+    def cmd_print_start(self, name, gcmd):
+        if self._starting:
+            self._orig_start[name](gcmd)   # inside a start that was checked already
+            return
         if self.gate == "held":
             self._gate_clear()         # a new print replaces the one being held
         if self._skip_next or not self.server:
             if self._skip_next:
                 gcmd.respond_info("PrintWarden: bed check skipped for this print")
             self._skip_next = False
-            self._orig_print_file(gcmd)
+            self._run_start(name, gcmd)
             return
         filename = gcmd.get("FILENAME", "")
         self.gate, self.gate_since, self.gate_message = "checking", time.time(), ""
@@ -317,7 +351,7 @@ class PrintWarden:
             if action != "pause":
                 if message:
                     gcmd.respond_info("PrintWarden: " + message)
-                self._orig_print_file(gcmd)
+                self._run_start(name, gcmd)
                 return
             message = message or "The bed may not be clear."
         else:
@@ -326,15 +360,15 @@ class PrintWarden:
             if self.setting("unreachable")[0] != "pause":
                 gcmd.respond_info("PrintWarden could not be reached (%s): bed not checked,"
                                   " the print continues." % err)
-                self._orig_print_file(gcmd)
+                self._run_start(name, gcmd)
                 return
             message = "PrintWarden could not be reached (%s), so the bed was not checked." % err
-        self._hold(gcmd, message)
+        self._hold(name, gcmd, message)
 
-    def _hold(self, gcmd, message):
+    def _hold(self, name, gcmd, message):
         """Hold the print before it starts: not even the start macro runs, so nothing
-        homes, heats or moves (Zmod's SDCARD_PRINT_FILE homes and lifts Z before the
-        file starts, and the AD5X homes Z on the bed). Resume starts it as asked."""
+        homes, heats or moves (Zmod's print start homes and lifts Z before the file
+        starts, and the AD5X homes Z on the bed). Resume starts it as asked."""
         raw = ""
         try:
             raw = gcmd.get_raw_command_parameters()
@@ -342,7 +376,7 @@ class PrintWarden:
             pass
         if not raw.strip():
             raw = " ".join('%s="%s"' % (k, v) for k, v in gcmd.get_command_parameters().items())
-        self._held = "SDCARD_PRINT_FILE " + raw.strip()
+        self._held = (name + " " + raw.strip()).strip()
         self.gate, self.gate_since, self.gate_message = "held", time.time(), message
         logging.info("printwarden: print held before its start: %s", message)
         gcmd.respond_info("PrintWarden: %s The print waits until you check the bed:"
@@ -368,8 +402,11 @@ class PrintWarden:
         held = self._held
         self._gate_clear()
         gcmd.respond_info("PrintWarden: starting the print")
-        self._skip_next = True
-        self.gcode.run_script_from_command(held)
+        self._starting += 1
+        try:
+            self.gcode.run_script_from_command(held)
+        finally:
+            self._starting -= 1
 
     def cmd_RESUME(self, gcmd):
         if self.gate == "held":

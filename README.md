@@ -31,7 +31,9 @@ It waits for the answer (up to `timeout`, 20 s) before anything runs.
 
 The check runs only on a paired printer, and only for prints started
 through `SDCARD_PRINT_FILE` (every print Moonraker starts: Fluidd,
-Mainsail, HelixScreen, OrcaSlicer upload-and-print).
+Mainsail, HelixScreen, OrcaSlicer upload-and-print). On Zmod, Moonraker's
+print start runs `_ZSDCARD_PRINT_FILE` first, which homes for the IFS color
+map before it runs `SDCARD_PRINT_FILE`, so the check runs there, before it.
 
 ## Install
 
