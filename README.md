@@ -8,10 +8,30 @@ plugin covers what can only be done on the printer: running a check at a
 fixed point in a print, before the printer moves, and talking to the server
 while it does.
 
-> **Status: early skeleton (0.1.0-dev).** It pairs with the server, keeps
-> its settings and reports its state. The bed check at print start and the
-> timelapse checks come next; see the
+> **Status: early (0.1.0-dev).** It pairs with the server, keeps its
+> settings, reports its state and asks the server about the bed before each
+> print. The server's empty-bed check itself and the timelapse checks come
+> next; see the
 > [plan](https://github.com/DIEHARDave/PrintWarden/blob/main/docs/printer-plugin-plan.md).
+
+## Bed check at print start
+
+Before a print starts, the plugin asks PrintWarden whether the bed is clear.
+It waits for the answer (up to `timeout`, 20 s) before anything runs.
+
+* **Clear:** the print starts as usual.
+* **May not be clear:** the print is **held before it starts**. Not even the
+  start macro runs, so nothing homes, heats or moves. (Zmod's print start
+  homes and lifts Z before the file starts, and the AD5X homes Z on the
+  bed.) Mainsail, Fluidd and HelixScreen show a dialog with **Bed is clear,
+  start** and **Cancel print**. PrintWarden sends a notification with the
+  camera picture, and its page shows the same two buttons. `RESUME` from any
+  screen also starts the held print.
+* **PrintWarden can't be reached:** see the `unreachable` setting below.
+
+The check runs only on a paired printer, and only for prints started
+through `SDCARD_PRINT_FILE` (every print Moonraker starts: Fluidd,
+Mainsail, HelixScreen, OrcaSlicer upload-and-print).
 
 ## Install
 
@@ -61,7 +81,7 @@ PRINTWARDEN_PAIR SERVER=http://192.168.1.10:8095 NAME=AD5X-1
 
 | Setting | Values | Default | What it does |
 |---|---|---|---|
-| `unreachable` | `continue`, `pause` | `continue` | What happens when PrintWarden can't be reached at a print start. `continue`: a warning in the console, and the print runs. `pause`: the print waits at its start until you resume it. |
+| `unreachable` | `continue`, `pause` | `continue` | What happens when PrintWarden can't be reached at a print start. `continue`: a warning in the console, and the print runs. `pause`: the print is held before it starts, as above, until you start or cancel it. |
 
 Change a setting with:
 
@@ -85,11 +105,14 @@ setting with where its value came from.
 | `PRINTWARDEN_SET UNREACHABLE=continue\|pause` | Change a setting |
 | `PRINTWARDEN_PAIR SERVER=<url> [NAME=<printer>]` | Pair with a PrintWarden server |
 | `PRINTWARDEN_UNPAIR` | Forget the server |
+| `PRINTWARDEN_BED_OK` | Start the held print; with none held, skip the check for the next print |
+| `PRINTWARDEN_CANCEL` | Drop the held print |
 
 The state is in `printer.printwarden`, so Fluidd, Mainsail, HelixScreen
 and the server can all read it: `version`, `platform`, `paired`, `server`,
-`printer_name`, `server_ok`, `server_checked`, `last_error`, `gate`,
-`settings`, `setting_sources`.
+`printer_name`, `server_ok`, `server_checked`, `last_error`, `gate`
+(`idle`, `checking` or `held`), `gate_message`, `gate_result`,
+`gate_since`, `settings`, `setting_sources`.
 
 ## Development
 

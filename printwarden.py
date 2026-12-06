@@ -40,6 +40,8 @@ STATE_FILE = "printwarden.json"
 NAME_RE = re.compile(r"^[\w][\w .-]{0,62}$")
 URL_RE = re.compile(r"^https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?$")
 HELLO_TIMEOUT = 5.0
+GATE_POLL = 0.1          # seconds between checks for the server's answer
+PROMPT_TITLE = "PrintWarden"
 
 
 def detect_platform():
@@ -89,12 +91,21 @@ class PrintWarden:
         self.server_checked = 0.0
         self.server_info = {}
         self.last_error = ""
+        # Bed check at print start: idle, checking, or held (the print waits before
+        # it starts, nothing homed, heated or moved, until it is started or dropped)
         self.gate = "idle"
+        self.gate_message = ""
+        self.gate_result = ""
+        self.gate_since = 0.0
+        self._held = None          # the SDCARD_PRINT_FILE line being held
+        self._skip_next = False
+        self._orig_print_file = None
+        self._orig_resume = None
         self._hello_lock = threading.Lock()
 
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
-        for cmd in ("STATUS", "SET", "PAIR", "UNPAIR"):
+        for cmd in ("STATUS", "SET", "PAIR", "UNPAIR", "BED_OK", "CANCEL"):
             self.gcode.register_command("PRINTWARDEN_" + cmd,
                                         getattr(self, "cmd_PRINTWARDEN_" + cmd),
                                         desc=getattr(self, "cmd_PRINTWARDEN_%s_help" % cmd))
@@ -175,7 +186,25 @@ class PrintWarden:
         self.save_variables = self.printer.lookup_object("save_variables", None)
 
     def _handle_ready(self):
+        self._wrap_commands()
         self.hello()
+
+    def _wrap_commands(self):
+        """Wrap the print start and RESUME, whatever registered them (Klipper, or a
+        firmware macro that renamed Klipper's): every print Moonraker starts goes
+        through SDCARD_PRINT_FILE, before anything heats or moves."""
+        handlers = getattr(self.gcode, "ready_gcode_handlers", {})
+        if "SDCARD_PRINT_FILE" in handlers and self._orig_print_file is None:
+            self._orig_print_file = self.gcode.register_command("SDCARD_PRINT_FILE", None)
+            self.gcode.register_command("SDCARD_PRINT_FILE", self.cmd_SDCARD_PRINT_FILE,
+                                        desc="Start a print; PrintWarden checks the bed first")
+        if "RESUME" in handlers and self._orig_resume is None:
+            self._orig_resume = self.gcode.register_command("RESUME", None)
+            self.gcode.register_command("RESUME", self.cmd_RESUME,
+                                        desc="Resume the print (or start the one PrintWarden"
+                                             " is holding)")
+        if self._orig_print_file is None:
+            logging.warning("printwarden: no SDCARD_PRINT_FILE: no bed check at print start")
 
     # --- talking to the server ---
 
@@ -191,7 +220,7 @@ class PrintWarden:
         body = {
             "printer_name": self.printer_name, "version": VERSION, "platform": self.platform,
             "settings": {k: self.setting(k)[0] for k in SETTINGS},
-            "capabilities": ["status"],
+            "capabilities": ["status", "gate"],
         }
         url = self.server + "/api/plugin/hello"
 
@@ -205,12 +234,12 @@ class PrintWarden:
 
         threading.Thread(target=run, name="printwarden-hello", daemon=True).start()
 
-    def _post(self, url, body):
+    def _post(self, url, body, timeout=HELLO_TIMEOUT):
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=HELLO_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read(65536)
             try:
                 info = json.loads(raw.decode("utf-8") or "{}")
@@ -240,6 +269,133 @@ class PrintWarden:
         else:
             logging.warning("printwarden: server %s could not be reached: %s", self.server, err)
 
+    # --- bed check at print start ---
+
+    def ask_gate(self, filename):
+        """Ask the server about the bed, waiting in Klipper's reactor (like G4) so
+        Klipper stays responsive. Returns (ok, answer, error)."""
+        body = {"printer_name": self.printer_name, "file": filename, "version": VERSION}
+        url = self.server + "/api/plugin/gate"
+        box = {}
+        done = threading.Event()
+
+        def run():
+            box["r"] = self._post(url, body, timeout=self.timeout)
+            done.set()
+
+        threading.Thread(target=run, name="printwarden-gate", daemon=True).start()
+        end = self.reactor.monotonic() + self.timeout + 1.0
+        while not done.is_set():
+            now = self.reactor.monotonic()
+            if now >= end:
+                return False, {}, "no answer in %.0f s" % self.timeout
+            self.reactor.pause(now + GATE_POLL)
+        return box["r"]
+
+    def cmd_SDCARD_PRINT_FILE(self, gcmd):
+        if self.gate == "held":
+            self._gate_clear()         # a new print replaces the one being held
+        if self._skip_next or not self.server:
+            if self._skip_next:
+                gcmd.respond_info("PrintWarden: bed check skipped for this print")
+            self._skip_next = False
+            self._orig_print_file(gcmd)
+            return
+        filename = gcmd.get("FILENAME", "")
+        self.gate, self.gate_since, self.gate_message = "checking", time.time(), ""
+        gcmd.respond_info("PrintWarden: checking the bed...")
+        try:
+            ok, answer, err = self.ask_gate(filename)
+        finally:
+            self.gate = "idle"
+        self.server_checked = time.time()
+        if ok:
+            self.server_ok, self.last_error = True, ""
+            action = str(answer.get("action", "continue")).lower()
+            self.gate_result = str(answer.get("result", ""))[:40]
+            message = str(answer.get("message", ""))[:300]
+            if action != "pause":
+                if message:
+                    gcmd.respond_info("PrintWarden: " + message)
+                self._orig_print_file(gcmd)
+                return
+            message = message or "The bed may not be clear."
+        else:
+            self.server_ok, self.last_error = False, err
+            self.gate_result = "unreachable"
+            if self.setting("unreachable")[0] != "pause":
+                gcmd.respond_info("PrintWarden could not be reached (%s): bed not checked,"
+                                  " the print continues." % err)
+                self._orig_print_file(gcmd)
+                return
+            message = "PrintWarden could not be reached (%s), so the bed was not checked." % err
+        self._hold(gcmd, message)
+
+    def _hold(self, gcmd, message):
+        """Hold the print before it starts: not even the start macro runs, so nothing
+        homes, heats or moves (Zmod's SDCARD_PRINT_FILE homes and lifts Z before the
+        file starts, and the AD5X homes Z on the bed). Resume starts it as asked."""
+        raw = ""
+        try:
+            raw = gcmd.get_raw_command_parameters()
+        except AttributeError:
+            pass
+        if not raw.strip():
+            raw = " ".join('%s="%s"' % (k, v) for k, v in gcmd.get_command_parameters().items())
+        self._held = "SDCARD_PRINT_FILE " + raw.strip()
+        self.gate, self.gate_since, self.gate_message = "held", time.time(), message
+        logging.info("printwarden: print held before its start: %s", message)
+        gcmd.respond_info("PrintWarden: %s The print waits until you check the bed:"
+                          " RESUME or PRINTWARDEN_BED_OK starts it, PRINTWARDEN_CANCEL drops it."
+                          % message)
+        self._prompt(message + " Check the bed, then start the print or cancel it.")
+
+    def _prompt(self, message):
+        """A dialog with the two choices, in Mainsail, Fluidd and HelixScreen."""
+        raw = self.gcode.respond_raw
+        raw("// action:prompt_begin %s" % PROMPT_TITLE)
+        raw("// action:prompt_text %s" % message.replace("\n", " "))
+        raw("// action:prompt_footer_button Cancel print|PRINTWARDEN_CANCEL|error")
+        raw("// action:prompt_footer_button Bed is clear, start|PRINTWARDEN_BED_OK|primary")
+        raw("// action:prompt_show")
+
+    def _gate_clear(self):
+        if self.gate == "held":
+            self.gcode.respond_raw("// action:prompt_end")
+        self.gate, self.gate_message, self._held = "idle", "", None
+
+    def _release(self, gcmd):
+        held = self._held
+        self._gate_clear()
+        gcmd.respond_info("PrintWarden: starting the print")
+        self._skip_next = True
+        self.gcode.run_script_from_command(held)
+
+    def cmd_RESUME(self, gcmd):
+        if self.gate == "held":
+            self._release(gcmd)
+            return
+        self._orig_resume(gcmd)
+
+    cmd_PRINTWARDEN_BED_OK_help = ("The bed is clear: start the print PrintWarden is holding,"
+                                   " or skip the check for the next print")
+
+    def cmd_PRINTWARDEN_BED_OK(self, gcmd):
+        if self.gate == "held":
+            self._release(gcmd)
+            return
+        self._skip_next = True
+        gcmd.respond_info("PrintWarden: the next print starts without a bed check")
+
+    cmd_PRINTWARDEN_CANCEL_help = "Drop the print PrintWarden is holding"
+
+    def cmd_PRINTWARDEN_CANCEL(self, gcmd):
+        if self.gate != "held":
+            gcmd.respond_info("PrintWarden: no print is being held")
+            return
+        self._gate_clear()
+        gcmd.respond_info("PrintWarden: print cancelled before it started")
+
     # --- status (printer.printwarden) ---
 
     def get_status(self, eventtime=None):
@@ -257,6 +413,9 @@ class PrintWarden:
             "server_checked": self.server_checked,
             "last_error": self.last_error,
             "gate": self.gate,
+            "gate_message": self.gate_message,
+            "gate_result": self.gate_result,
+            "gate_since": self.gate_since,
             "settings": settings,
             "setting_sources": sources,
         }

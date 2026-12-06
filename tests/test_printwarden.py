@@ -23,8 +23,21 @@ class GcodeError(Exception):
 
 
 class FakeReactor:
+    NEVER = 9e99
+
     def __init__(self):
         self.callbacks = []
+        self.timers = []
+
+    def monotonic(self):
+        return time.monotonic()
+
+    def pause(self, waketime):
+        time.sleep(max(0.0, min(0.05, waketime - time.monotonic())))
+
+    def register_timer(self, cb, when):
+        self.timers.append(cb)
+        return cb
 
     def register_async_callback(self, cb):
         self.callbacks.append(cb)
@@ -46,17 +59,55 @@ class FakeGcode:
     def __init__(self, printer):
         self.printer = printer
         self.commands = {}
+        self.ready_gcode_handlers = self.commands
         self.scripts = []
+        self.raw = []
 
     def register_command(self, name, func, desc=None):
-        self.commands[name] = func
+        old = self.commands.pop(name, None)
+        if func is not None:
+            self.commands[name] = func
+        return old
+
+    def respond_raw(self, msg):
+        self.raw.append(msg)
 
     def run_script_from_command(self, script):
         self.scripts.append(script)
+        if script.startswith("SDCARD_PRINT_FILE "):
+            raw = script[len("SDCARD_PRINT_FILE "):]
+            params = dict((k, v.strip('"')) for k, v in (p.split("=", 1) for p in raw.split(" ")))
+            self.commands["SDCARD_PRINT_FILE"](FakeGcmd(_raw=raw, **params))
+            return
+        if not script.startswith("SAVE_VARIABLE"):
+            return
         # What Klipper's SAVE_VARIABLE does with VALUE
         parts = dict(p.split("=", 1) for p in script.split(" ")[1:])
         sv = self.printer.objects["save_variables"]
         sv.allVariables[parts["VARIABLE"]] = ast.literal_eval(ast.literal_eval(parts["VALUE"]))
+
+
+class FakePauseResume:
+    def __init__(self, stats):
+        self.stats = stats
+        self.is_paused = False
+        self.calls = []
+
+    def cmd_PAUSE(self, gcmd):
+        self.calls.append("pause")
+        self.is_paused = True
+        self.stats.state = "paused"
+
+    def send_resume_command(self):
+        self.calls.append("resume")
+        self.stats.state = "printing"
+
+
+class FakeStats:
+    state = "standby"
+
+    def get_status(self, eventtime):
+        return {"state": self.state}
 
 
 class FakePrinter:
@@ -65,10 +116,20 @@ class FakePrinter:
         self.objects = {}
         self.gcode = FakeGcode(self)
         self.objects["gcode"] = self.gcode
+        self.objects["print_stats"] = FakeStats()
+        self.objects["pause_resume"] = FakePauseResume(self.objects["print_stats"])
+        self.started = []
+        self.resumed = []
+        self.gcode.commands["SDCARD_PRINT_FILE"] = lambda g: self._start(g)
+        self.gcode.commands["RESUME"] = lambda g: self.resumed.append(g)
         if save_variables:
             self.objects["save_variables"] = FakeSaveVariables()
         self.handlers = {}
         self.config_file = config_file
+
+    def _start(self, gcmd):
+        self.started.append(gcmd.get("FILENAME"))
+        self.objects["print_stats"].state = "printing"
 
     def get_reactor(self):
         return self.reactor
@@ -109,9 +170,16 @@ class FakeConfig:
 class FakeGcmd:
     error = GcodeError
 
-    def __init__(self, **params):
+    def __init__(self, _raw=None, **params):
         self.params = params
+        self.raw = _raw if _raw is not None else " ".join('%s="%s"' % kv for kv in params.items())
         self.responses = []
+
+    def get_raw_command_parameters(self):
+        return self.raw
+
+    def get_command_parameters(self):
+        return dict(self.params)
 
     def get(self, key, default=KeyError):
         if key in self.params:
@@ -190,14 +258,20 @@ def test_pair_validation(tmp_path):
 class Handler(BaseHTTPRequestHandler):
     received = []
     status = 200
+    gate = {"action": "continue", "result": "clear"}
+    delay = 0.0
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         Handler.received.append((self.path, json.loads(body)))
+        time.sleep(Handler.delay)
         self.send_response(Handler.status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(b'{"ok": true, "server_version": "0.6.0", "printer_name": "AD5X-1"}')
+        if self.path == "/api/plugin/gate":
+            self.wfile.write(json.dumps(Handler.gate).encode())
+        else:
+            self.wfile.write(b'{"ok": true, "server_version": "0.6.0", "printer_name": "AD5X-1"}')
 
     def log_message(self, *a):
         pass
@@ -207,7 +281,8 @@ class Handler(BaseHTTPRequestHandler):
 def server():
     srv = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    Handler.received, Handler.status = [], 200
+    Handler.received, Handler.status, Handler.delay = [], 200, 0.0
+    Handler.gate = {"action": "continue", "result": "clear"}
     yield "http://127.0.0.1:%d" % srv.server_address[1]
     srv.shutdown()
 
@@ -266,3 +341,107 @@ def test_no_server_no_hello(tmp_path):
     printer, pw = make(tmp_path)
     printer.fire("klippy:ready")
     assert printer.reactor.callbacks == [] and pw.server_ok is None
+
+
+# --- bed check at print start ---
+
+def ready(tmp_path, options=None, save_variables=True):
+    printer, pw = make(tmp_path, options, save_variables)
+    printer.fire("klippy:ready")
+    if pw.server:
+        printer.reactor.run_callbacks(wait=4)   # the hello, so it isn't taken for the gate call
+    Handler.received.clear()
+    return printer, pw
+
+
+def start(printer, name="cube.gcode"):
+    g = FakeGcmd(FILENAME=name)
+    printer.gcode.commands["SDCARD_PRINT_FILE"](g)
+    return g
+
+
+def test_not_paired_prints_without_asking(tmp_path):
+    printer, pw = ready(tmp_path)
+    start(printer)
+    assert printer.started == ["cube.gcode"] and pw.gate == "idle"
+
+
+def test_gate_clear(tmp_path, server):
+    printer, pw = ready(tmp_path, {"server": server, "printer_name": "AD5X-1"})
+    g = start(printer)
+    path, body = Handler.received[-1]
+    assert path == "/api/plugin/gate" and body["file"] == "cube.gcode" and body["printer_name"] == "AD5X-1"
+    assert printer.started == ["cube.gcode"] and pw.gate == "idle" and pw.gate_result == "clear"
+    assert printer.objects["pause_resume"].calls == []
+    assert "checking the bed" in g.responses[0]
+
+
+def test_gate_hold_then_start(tmp_path, server):
+    Handler.gate = {"action": "pause", "result": "not_clear", "message": "Something is on the bed."}
+    printer, pw = ready(tmp_path, {"server": server})
+    g = start(printer)
+    # Held: the start macro (homing!) never ran
+    assert printer.started == [] and printer.objects["pause_resume"].calls == []
+    st = pw.get_status()
+    assert st["gate"] == "held" and st["gate_message"] == "Something is on the bed."
+    assert "// action:prompt_begin PrintWarden" in printer.gcode.raw
+    assert any("PRINTWARDEN_BED_OK" in r for r in printer.gcode.raw)
+    assert any("PRINTWARDEN_CANCEL" in r for r in printer.gcode.raw)
+    assert "Something is on the bed." in g.responses[-1]
+    # RESUME (screen, Mainsail) starts it as asked, without asking again
+    asked = len(Handler.received)
+    printer.gcode.commands["RESUME"](FakeGcmd())
+    assert printer.started == ["cube.gcode"] and printer.resumed == []
+    assert len(Handler.received) == asked
+    assert pw.gate == "idle" and "// action:prompt_end" in printer.gcode.raw
+    # Later RESUMEs go to the firmware's
+    printer.gcode.commands["RESUME"](FakeGcmd())
+    assert len(printer.resumed) == 1
+
+
+def test_gate_hold_bed_ok_and_cancel(tmp_path, server):
+    Handler.gate = {"action": "pause", "result": "not_clear"}
+    printer, pw = ready(tmp_path, {"server": server})
+    start(printer)
+    pw.cmd_PRINTWARDEN_BED_OK(FakeGcmd())
+    assert pw.gate == "idle" and printer.started == ["cube.gcode"]
+    start(printer, "two.gcode")
+    assert pw.gate == "held"
+    g = FakeGcmd()
+    pw.cmd_PRINTWARDEN_CANCEL(g)
+    assert pw.gate == "idle" and printer.started == ["cube.gcode"]
+    assert printer.gcode.raw[-1] == "// action:prompt_end" and "cancelled" in g.responses[0]
+    # A new print replaces a held one
+    start(printer, "three.gcode")
+    start(printer, "four.gcode")
+    assert pw._held == 'SDCARD_PRINT_FILE FILENAME="four.gcode"'
+
+
+def test_bed_ok_skips_next_check(tmp_path, server):
+    Handler.gate = {"action": "pause", "result": "not_clear"}
+    printer, pw = ready(tmp_path, {"server": server})
+    pw.cmd_PRINTWARDEN_BED_OK(FakeGcmd())
+    start(printer)
+    assert pw.gate == "idle" and Handler.received == [] and printer.started == ["cube.gcode"]
+    start(printer, "two.gcode")         # only the next one
+    assert pw.gate == "held"
+
+
+def test_unreachable_continue_and_pause(tmp_path):
+    printer, pw = ready(tmp_path, {"server": "http://127.0.0.1:9", "timeout": "2"})
+    g = start(printer)
+    assert printer.started == ["cube.gcode"] and pw.gate == "idle"
+    assert "could not be reached" in g.responses[-1] and "continues" in g.responses[-1]
+    assert pw.get_status()["server_ok"] is False
+    pw.cmd_PRINTWARDEN_SET(FakeGcmd(UNREACHABLE="pause"))
+    start(printer, "two.gcode")
+    assert pw.gate == "held" and "could not be reached" in pw.gate_message
+    assert printer.started == ["cube.gcode"]
+
+
+def test_gate_timeout(tmp_path, server):
+    Handler.delay = 3.5
+    printer, pw = ready(tmp_path, {"server": server, "timeout": "2"})
+    g = start(printer)
+    assert printer.started == ["cube.gcode"] and pw.gate_result == "unreachable"
+    assert "could not be reached" in g.responses[-1]
