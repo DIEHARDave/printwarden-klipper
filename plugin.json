@@ -4,6 +4,7 @@
   "version": "0.1.0-dev",
   "author": "DIEHARDave",
   "url": "https://github.com/DIEHARDave/printwarden-klipper",
+  "requires_os": "1.6",
   "requires": [],
   "conflicts": []
 }
