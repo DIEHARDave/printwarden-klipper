@@ -228,6 +228,15 @@ class PrintWarden:
         self.server_checked = time.time()
         if ok:
             logging.info("printwarden: server %s answered", self.server)
+            # Paired without a name: the server found the printer by its address and
+            # says which one it is. Keep that, so the next hello names it.
+            name = str(info.get("printer_name") or "")
+            if name and not self.printer_name and NAME_RE.match(name):
+                self.state["printer_name"] = name
+                try:
+                    self._save_state()
+                except OSError as e:
+                    logging.warning("printwarden: could not save %s: %s", self.state_path, e)
         else:
             logging.warning("printwarden: server %s could not be reached: %s", self.server, err)
 

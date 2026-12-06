@@ -197,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(Handler.status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(b'{"ok": true, "server_version": "0.6.0"}')
+        self.wfile.write(b'{"ok": true, "server_version": "0.6.0", "printer_name": "AD5X-1"}')
 
     def log_message(self, *a):
         pass
@@ -252,6 +252,14 @@ def test_hello_http_error(tmp_path, server):
     pw.hello()
     printer.reactor.run_callbacks()
     assert pw.server_ok is False and pw.last_error == "HTTP 404"
+
+
+def test_pair_without_name_keeps_server_name(tmp_path, server):
+    printer, pw = make(tmp_path)
+    pw.cmd_PRINTWARDEN_PAIR(FakeGcmd(SERVER=server))
+    printer.reactor.run_callbacks()
+    assert pw.printer_name == "AD5X-1"
+    assert json.loads((tmp_path / "printwarden.json").read_text())["printer_name"] == "AD5X-1"
 
 
 def test_no_server_no_hello(tmp_path):
