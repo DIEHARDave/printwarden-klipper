@@ -1,0 +1,9 @@
+{
+  "name": "printwarden",
+  "description": "PrintWarden on the printer: pairs with the PrintWarden server (failure detection, timelapses) and adds the checks that need the printer",
+  "version": "0.1.0-dev",
+  "author": "DIEHARDave",
+  "url": "https://github.com/DIEHARDave/printwarden-klipper",
+  "requires": [],
+  "conflicts": []
+}
