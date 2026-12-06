@@ -40,6 +40,50 @@ On the Snapmaker U1, Snapmaker Orca and the Snapmaker app start prints with
 `SDCARD_PRINT_FILE_WITH_PARAMETERS`; the check runs there too, and a held
 print starts later with every parameter as sent.
 
+### Teaching it the empty bed
+
+PrintWarden compares the camera picture with pictures of the same bed when
+empty. Save them from the printer with the bed clear:
+
+```
+PRINTWARDEN_BED_EMPTY PLATE="Textured PEI" Z=120
+```
+
+`PLATE` names the build plate (save one set per plate you use). `Z` moves the
+bed to that height first, homing first when needed, so a bed that sits out of
+the camera's view after homing can be brought into it. Without `Z` the bed
+stays where it is. Draw the bed area on PrintWarden's page once (AI Monitor
+card, **Bed check**). A check that moved to a height compares only with
+pictures saved at that height (within 3 mm); other checks use the pictures
+saved without a height, plus those near the bed's current height.
+
+### More checks during the print start
+
+The check before the print starts sees the bed wherever it was left, which
+on some printers is out of the camera's view. Add checks to the slicer's
+machine start G-code, where the bed is in view:
+
+```
+G28
+PRINTWARDEN_CHECK Z=120              ; after homing: bed moved to Z=120, checked
+...
+PRINTWARDEN_CHECK STAGE=before_mesh  ; last check, before leveling or purging
+BED_MESH_CALIBRATE
+```
+
+`PRINTWARDEN_CHECK Z=<height>` moves there only when Z is homed (otherwise it
+checks where the bed is). Pick a height at or above where the start G-code
+already has the nozzle, so nothing moves toward what may be on the bed. Save
+an empty-bed picture at the same height (`PRINTWARDEN_BED_EMPTY Z=120`).
+
+When the bed may not be clear and the printer's Bed check is **Alert +
+pause**, `PRINTWARDEN_CHECK` **stops the print**: it turns the heaters off and
+ends the file with an error, so nothing after it runs. (A pause would let the
+rest of the start macro run, and the G-code that waits for an answer would
+block the screen.) With **Alert**, PrintWarden notifies and the print goes on.
+`STAGE` is a label shown in PrintWarden's notification and log; the default
+is `check`. Run by hand without a print, the command reports what it found.
+
 ## Install
 
 ### Zmod (AD5X, Creator 5 Pro)
@@ -162,6 +206,8 @@ setting with where its value came from.
 | `PRINTWARDEN_UNPAIR` | Forget the server |
 | `PRINTWARDEN_BED_OK` | Start the held print; with none held, skip the check for the next print |
 | `PRINTWARDEN_CANCEL` | Drop the held print |
+| `PRINTWARDEN_BED_EMPTY [PLATE=<name>] [Z=<height>]` | Save the empty bed as PrintWarden's reference (homes and moves to Z first when given); not during a print |
+| `PRINTWARDEN_CHECK [Z=<height>] [STAGE=<label>]` | Check the bed now, for the start G-code; stops the print if it may not be clear |
 
 The state is in `printer.printwarden`, so Fluidd, Mainsail, HelixScreen
 and the server can all read it: `version`, `platform`, `paired`, `server`,

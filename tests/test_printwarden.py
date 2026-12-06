@@ -78,6 +78,13 @@ class FakeGcode:
 
     def run_script_from_command(self, script):
         self.scripts.append(script)
+        # Homing and Z moves, as far as the toolhead stand-in needs them
+        th = self.printer.objects.get("toolhead")
+        for line in script.split("\n"):
+            if line == "G28":
+                th.homed = "xyz"
+            elif line.startswith("G1 Z"):
+                th.pos[2] = float(line.split()[1][1:])
         name, _, raw = script.partition(" ")
         if name in self.commands and "PRINT_FILE" in name:
             # Klipper splits extended parameters like a shell (quotes kept together)
@@ -110,9 +117,22 @@ class FakePauseResume:
 
 class FakeStats:
     state = "standby"
+    filename = ""
 
     def get_status(self, eventtime):
-        return {"state": self.state}
+        return {"state": self.state, "filename": self.filename}
+
+
+class FakeToolhead:
+    def __init__(self):
+        self.homed = ""
+        self.pos = [0.0, 0.0, 0.0, 0.0]
+
+    def get_status(self, eventtime):
+        return {"homed_axes": self.homed}
+
+    def get_position(self):
+        return list(self.pos)
 
 
 class FakePrinter:
@@ -122,6 +142,7 @@ class FakePrinter:
         self.gcode = FakeGcode(self)
         self.objects["gcode"] = self.gcode
         self.objects["print_stats"] = FakeStats()
+        self.objects["toolhead"] = FakeToolhead()
         self.objects["pause_resume"] = FakePauseResume(self.objects["print_stats"])
         self.started = []
         self.resumed = []
@@ -192,6 +213,10 @@ class FakeGcmd:
         if default is KeyError:
             raise GcodeError("missing " + key)
         return default
+
+    def get_float(self, key, default=KeyError, minval=None):
+        v = self.get(key, default)
+        return None if v is None else float(v)
 
     def respond_info(self, msg):
         self.responses.append(msg)
@@ -275,6 +300,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.path == "/api/plugin/gate":
             self.wfile.write(json.dumps(Handler.gate).encode())
+        elif self.path == "/api/plugin/bed-empty":
+            self.wfile.write(b'{"ok": true, "ref": "x_empty.jpg", "refs": 3, "area": false}')
         else:
             self.wfile.write(b'{"ok": true, "server_version": "0.6.0", "printer_name": "AD5X-1"}')
 
@@ -548,3 +575,76 @@ def test_u1_params_start_clear(tmp_path, server):
     printer, pw = u1_ready(tmp_path, {"server": server})
     params = u1_start(printer)
     assert printer.u1_started == [params] and len(Handler.received) == 1 and pw._starting == 0
+
+
+# --- PRINTWARDEN_BED_EMPTY and PRINTWARDEN_CHECK ---
+
+def test_bed_empty_homes_moves_and_saves(tmp_path, server):
+    printer, pw = ready(tmp_path, {"server": server, "printer_name": "AD5X-1"})
+    th = printer.objects["toolhead"]
+    g = FakeGcmd(PLATE="Textured PEI", Z="120")
+    pw.cmd_PRINTWARDEN_BED_EMPTY(g)
+    assert th.homed == "xyz" and th.pos[2] == 120.0            # homed, then moved
+    assert printer.gcode.scripts[0] == "G28"
+    path, body = Handler.received[-1]
+    assert path == "/api/plugin/bed-empty" and body["plate"] == "Textured PEI" and body["z"] == 120.0
+    assert "empty bed saved (Textured PEI, Z=120); 3 empty-bed pictures" in g.responses[-1]
+    assert "Draw the bed area" in g.responses[-1]
+    # Without Z nothing moves
+    printer.gcode.scripts.clear()
+    pw.cmd_PRINTWARDEN_BED_EMPTY(FakeGcmd())
+    assert printer.gcode.scripts == [] and Handler.received[-1][1]["z"] is None
+    # Never during a print
+    printer.objects["print_stats"].state = "printing"
+    with pytest.raises(GcodeError):
+        pw.cmd_PRINTWARDEN_BED_EMPTY(FakeGcmd(Z="120"))
+
+
+def test_check_clear_continues(tmp_path, server):
+    printer, pw = ready(tmp_path, {"server": server})
+    th = printer.objects["toolhead"]
+    th.homed, th.pos[2] = "xyz", 5.0
+    printer.objects["print_stats"].state = "printing"
+    printer.objects["print_stats"].filename = "cube.gcode"
+    g = FakeGcmd(Z="120")
+    pw.cmd_PRINTWARDEN_CHECK(g)
+    path, body = Handler.received[-1]
+    assert body["stage"] == "check" and body["z"] == 120.0 and body["explicit_z"] is True
+    assert body["file"] == "cube.gcode" and th.pos[2] == 120.0 and pw.gate == "idle"
+
+
+def test_check_not_clear_stops_the_print(tmp_path, server):
+    Handler.gate = {"action": "stop", "result": "not_clear", "message": "Something may be on the bed."}
+    printer, pw = ready(tmp_path, {"server": server})
+    th = printer.objects["toolhead"]
+    th.homed = "xyz"
+    printer.objects["print_stats"].state = "printing"
+    with pytest.raises(GcodeError) as e:
+        pw.cmd_PRINTWARDEN_CHECK(FakeGcmd(Z="120"))
+    assert "stopped the print" in str(e.value) and "TURN_OFF_HEATERS" in printer.gcode.scripts
+    # Not printing (run by hand): says so, stops nothing
+    printer.objects["print_stats"].state = "standby"
+    g = FakeGcmd()
+    pw.cmd_PRINTWARDEN_CHECK(g)
+    assert "nothing was stopped" in g.responses[-1]
+
+
+def test_check_not_homed_does_not_move(tmp_path, server):
+    printer, pw = ready(tmp_path, {"server": server})
+    g = FakeGcmd(Z="120")
+    pw.cmd_PRINTWARDEN_CHECK(g)
+    assert printer.gcode.scripts == [] and "isn't homed" in g.responses[0]
+    body = Handler.received[-1][1]
+    assert body["explicit_z"] is False and body["z"] is None
+
+
+def test_check_unreachable(tmp_path):
+    printer, pw = ready(tmp_path, {"server": "http://127.0.0.1:9", "timeout": 2})
+    printer.objects["print_stats"].state = "printing"
+    g = FakeGcmd()
+    pw.cmd_PRINTWARDEN_CHECK(g)                 # continue: a warning only
+    assert "the print continues" in g.responses[-1]
+    pw.state["settings"] = {}
+    printer.objects["save_variables"].allVariables["printwarden_unreachable"] = "pause"
+    with pytest.raises(GcodeError):
+        pw.cmd_PRINTWARDEN_CHECK(FakeGcmd())

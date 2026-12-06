@@ -51,6 +51,7 @@ HELLO_RETRY = 60.0       # seconds before saying hello again after a failure
 # pass straight through.
 START_COMMANDS = ("_ZSDCARD_PRINT_FILE", "SDCARD_PRINT_FILE_WITH_PARAMETERS", "SDCARD_PRINT_FILE")
 PROMPT_TITLE = "PrintWarden"
+CAMERA_SETTLE = 1.5      # seconds after a Z move before the picture
 
 
 def detect_platform():
@@ -87,6 +88,8 @@ class PrintWarden:
             if value:
                 self.cfg_settings[key] = value
         self.timeout = config.getfloat("timeout", 20.0, minval=2.0, maxval=120.0)
+        # Z moves for PRINTWARDEN_BED_EMPTY Z= and PRINTWARDEN_CHECK Z=, in mm/s
+        self.z_speed = config.getfloat("z_speed", 10.0, minval=1.0, maxval=50.0)
 
         config_file = self.printer.get_start_args().get("config_file", "")
         self.state_path = os.path.join(os.path.dirname(os.path.abspath(config_file))
@@ -116,7 +119,7 @@ class PrintWarden:
 
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
-        for cmd in ("STATUS", "SET", "PAIR", "UNPAIR", "BED_OK", "CANCEL"):
+        for cmd in ("STATUS", "SET", "PAIR", "UNPAIR", "BED_OK", "CANCEL", "BED_EMPTY", "CHECK"):
             self.gcode.register_command("PRINTWARDEN_" + cmd,
                                         getattr(self, "cmd_PRINTWARDEN_" + cmd),
                                         desc=getattr(self, "cmd_PRINTWARDEN_%s_help" % cmd))
@@ -296,11 +299,16 @@ class PrintWarden:
 
     # --- bed check at print start ---
 
-    def ask_gate(self, filename):
-        """Ask the server about the bed, waiting in Klipper's reactor (like G4) so
-        Klipper stays responsive. Returns (ok, answer, error)."""
+    def ask_gate(self, filename, extra=None):
+        """Ask the server about the bed. Returns (ok, answer, error)."""
         body = {"printer_name": self.printer_name, "file": filename, "version": VERSION}
-        url = self.server + "/api/plugin/gate"
+        body.update(extra or {})
+        return self._ask("/api/plugin/gate", body)
+
+    def _ask(self, path, body):
+        """POST to the server, waiting in Klipper's reactor (like G4) so Klipper
+        stays responsive. Returns (ok, answer, error)."""
+        url = self.server + path
         box = {}
         done = threading.Event()
 
@@ -316,6 +324,129 @@ class PrintWarden:
                 return False, {}, "no answer in %.0f s" % self.timeout
             self.reactor.pause(now + GATE_POLL)
         return box["r"]
+
+    # --- the bed's height, for pictures and checks taken with the bed in view ---
+
+    def _toolhead_z(self):
+        """The bed's Z when Z is homed, else None."""
+        toolhead = self.printer.lookup_object("toolhead")
+        if "z" not in toolhead.get_status(self.reactor.monotonic()).get("homed_axes", ""):
+            return None
+        return float(toolhead.get_position()[2])
+
+    def _printing(self):
+        stats = self.printer.lookup_object("print_stats", None)
+        if stats is None:
+            return False
+        return stats.get_status(self.reactor.monotonic()).get("state") in ("printing", "paused")
+
+    def _print_file(self):
+        stats = self.printer.lookup_object("print_stats", None)
+        if stats is None:
+            return ""
+        return str(stats.get_status(self.reactor.monotonic()).get("filename") or "")
+
+    def _move_z(self, z, home):
+        """Move the bed to Z (absolute), homing first when Z isn't homed and home is
+        set. Returns False when Z isn't homed and home isn't set."""
+        if self._toolhead_z() is None:
+            if not home:
+                return False
+            self.gcode.run_script_from_command("G28")
+        self.gcode.run_script_from_command(
+            "SAVE_GCODE_STATE NAME=printwarden_z\nG90\nG1 Z%.3f F%d\nM400\n"
+            "RESTORE_GCODE_STATE NAME=printwarden_z" % (z, self.z_speed * 60))
+        # Let the camera catch up with the bed (its stream lags a little)
+        self.reactor.pause(self.reactor.monotonic() + CAMERA_SETTLE)
+        return True
+
+    cmd_PRINTWARDEN_BED_EMPTY_help = ("The bed is empty: save the camera picture on PrintWarden"
+                                      " [PLATE=<name>] [Z=<height>: home if needed, move there first]")
+
+    def cmd_PRINTWARDEN_BED_EMPTY(self, gcmd):
+        if not self.server:
+            raise gcmd.error("PrintWarden: not paired with a server (PRINTWARDEN_PAIR)")
+        if self._printing():
+            raise gcmd.error("PrintWarden: not during a print")
+        plate = re.sub(r"[^\w .+-]", "", gcmd.get("PLATE", ""))[:40].strip()
+        z = gcmd.get_float("Z", None, minval=0.0)
+        if z is not None:
+            # The bed is empty (that's what this says), so homing and moving are safe
+            gcmd.respond_info("PrintWarden: moving the bed to Z=%g" % z)
+            self._move_z(z, home=True)
+        gcmd.respond_info("PrintWarden: saving the empty bed...")
+        ok, answer, err = self._ask("/api/plugin/bed-empty", {
+            "printer_name": self.printer_name, "plate": plate, "z": z, "version": VERSION})
+        if not ok or not answer.get("ok"):
+            raise gcmd.error("PrintWarden: could not save the empty bed: %s"
+                             % (answer.get("error") or err or "no answer"))
+        what = ", ".join(x for x in (plate, "Z=%g" % z if z is not None else "") if x)
+        gcmd.respond_info("PrintWarden: empty bed saved%s; %d empty-bed pictures%s"
+                          % (" (%s)" % what if what else "", answer.get("refs", 0),
+                             "" if answer.get("area") else
+                             ". Draw the bed area on PrintWarden's page (Bed check)"))
+
+    cmd_PRINTWARDEN_CHECK_help = ("Check the bed now (for the start G-code): [Z=<height>: move"
+                                  " there first, when homed]; stops the print if it isn't clear")
+
+    def cmd_PRINTWARDEN_CHECK(self, gcmd):
+        z = gcmd.get_float("Z", None, minval=0.0)
+        stage = re.sub(r"[^\w-]", "", gcmd.get("STAGE", "check"))[:40] or "check"
+        if not self.server:
+            gcmd.respond_info("PrintWarden: not paired, so the bed wasn't checked")
+            return
+        explicit = False
+        if z is not None:
+            if self._move_z(z, home=False):
+                explicit = True
+            else:
+                gcmd.respond_info("PrintWarden: Z isn't homed, so the bed stays where it is"
+                                  " for this check")
+        self.gate, self.gate_since, self.gate_message = "checking", time.time(), ""
+        gcmd.respond_info("PrintWarden: checking the bed%s..." % (" at Z=%g" % z if explicit else ""))
+        try:
+            ok, answer, err = self.ask_gate(self._print_file(), {
+                "stage": stage, "z": z if explicit else self._toolhead_z(),
+                "explicit_z": explicit})
+        finally:
+            self.gate = "idle"
+        self.server_checked = time.time()
+        if ok:
+            self.server_ok, self.last_error = True, ""
+            action = str(answer.get("action", "continue")).lower()
+            self.gate_result = str(answer.get("result", ""))[:40]
+            message = str(answer.get("message", ""))[:300]
+            if action not in ("stop", "pause"):
+                if message:
+                    gcmd.respond_info("PrintWarden: " + message)
+                return
+            message = message or "The bed may not be clear."
+        else:
+            self.server_ok, self.last_error = False, err
+            self.gate_result = "unreachable"
+            if self.setting("unreachable")[0] != "pause":
+                gcmd.respond_info("PrintWarden could not be reached (%s): bed not checked,"
+                                  " the print continues." % err)
+                return
+            message = "PrintWarden could not be reached (%s), so the bed was not checked." % err
+        self._stop(gcmd, message)
+
+    def _stop(self, gcmd, message):
+        """Stop the running print from inside its start: an error ends the file and
+        every macro running it, so nothing after the check runs (a pause would let
+        the rest of the start macro run)."""
+        self.gate_message = message
+        if not self._printing():
+            gcmd.respond_info("PrintWarden: %s (No print running, so nothing was stopped.)"
+                              % message)
+            return
+        logging.info("printwarden: stopping the print: %s", message)
+        try:
+            self.gcode.run_script_from_command("TURN_OFF_HEATERS")
+        except Exception:
+            logging.exception("printwarden: TURN_OFF_HEATERS failed")
+        raise gcmd.error("PrintWarden stopped the print: %s Clear the bed and start it again."
+                         % message)
 
     def _run_start(self, name, gcmd):
         """Run the start command it replaced; start commands it runs in turn pass
