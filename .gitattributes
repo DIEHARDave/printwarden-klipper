@@ -1,0 +1,7 @@
+# Files run or read on the printer; keep LF endings from a Windows checkout.
+*.sh text eol=lf
+*.py text eol=lf
+*.cfg text eol=lf
+*.conf text eol=lf
+*.json text eol=lf
+klipper/* text eol=lf
