@@ -49,6 +49,34 @@ map before it runs `SDCARD_PRINT_FILE`, so the check runs there, before it.
 
 To remove it: `DISABLE_PLUGIN name=printwarden`.
 
+### Kiln OS (AD5X)
+
+Over SSH, as root:
+
+```sh
+su -s /bin/sh klipper -c "git clone https://github.com/DIEHARDave/printwarden-klipper.git /data/ad5x/plugins/printwarden"
+```
+
+Then in the console:
+
+```gcode
+ENABLE_PLUGIN NAME=printwarden
+```
+
+Kiln adds the update entry to Software Updates by itself. Your own options
+go in a `[printwarden]` section in `local.cfg`. To remove it:
+`DISABLE_PLUGIN NAME=printwarden`, then delete the folder.
+
+### FLSUN T1 / T1 Pro
+
+As user `pi`, the same as other Klipper printers:
+
+```sh
+cd ~
+git clone https://github.com/DIEHARDave/printwarden-klipper.git
+~/printwarden-klipper/klipper/install.sh
+```
+
 ### Other Klipper printers
 
 For mainline Klipper and Moonraker (KIAUH-style: `~/klipper`,
@@ -65,7 +93,7 @@ The installer links the module, adds `[include printwarden.cfg]` to
 update entry to Software Updates and restarts Moonraker and Klipper. Other
 paths: set `PRINTER_DATA=...` and `KLIPPER_DIR=...` before the command.
 
-Kiln OS, the FLSUN T1 and the Snapmaker U1 follow.
+The Snapmaker U1 follows.
 
 ## Pairing
 
