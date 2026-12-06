@@ -19,12 +19,16 @@ zmod_install() {
     # The AD5X can have both the native Klipper and Zmod's Klipper 13: link
     # into every extras directory rather than guessing which one runs.
     linked=0
+    done_dirs=""
     for EXTRAS_DIR in \
         /usr/prog/klipper/klippy/extras \
         /usr/data/zmod/klipper/klippy/extras \
         ${KLIPPER_DIR:+"$KLIPPER_DIR/klippy/extras"}
     do
         [ -d "$EXTRAS_DIR" ] || continue
+        # KLIPPER_DIR is usually one of the two above: link each directory once
+        case " $done_dirs " in *" $(readlink -f "$EXTRAS_DIR") "*) continue ;; esac
+        done_dirs="$done_dirs $(readlink -f "$EXTRAS_DIR")"
         TARGET="$EXTRAS_DIR/$MODULE"
         # A dangling link can't be a working module: safe to replace.
         if [ -L "$TARGET" ] && [ ! -e "$TARGET" ]; then
