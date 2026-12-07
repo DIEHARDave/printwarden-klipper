@@ -116,6 +116,16 @@ class PrintWarden:
         self._hello_timer = None
         self._orig_resume = None
         self._hello_lock = threading.Lock()
+        # A printer screen (the PrintWarden HelixScreen plugin) that shows the bed
+        # check and the detection alerts itself holds a lease. While it lasts, no
+        # action:prompt is sent, and the server sends its alerts here instead of to
+        # the console.
+        self._screen = ""
+        self._screen_until = 0.0
+        self._prompt_open = False
+        # The server's last detection alert, for the screen (None = nothing to show)
+        self.alert = None
+        self._alert_id = 0
 
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
@@ -123,6 +133,12 @@ class PrintWarden:
             self.gcode.register_command("PRINTWARDEN_" + cmd,
                                         getattr(self, "cmd_PRINTWARDEN_" + cmd),
                                         desc=getattr(self, "cmd_PRINTWARDEN_%s_help" % cmd))
+        webhooks = self.printer.lookup_object("webhooks", None)
+        if webhooks is not None:
+            # printer.printwarden.screen and .alert through Moonraker: no line in the
+            # Mainsail or Fluidd console, and no wait on the G-code queue
+            webhooks.register_endpoint("printwarden/screen", self._ep_screen)
+            webhooks.register_endpoint("printwarden/alert", self._ep_alert)
 
     # --- state file (pairing, and settings on printers without [save_variables]) ---
 
@@ -463,6 +479,7 @@ class PrintWarden:
             return
         if self.gate == "held":
             self._gate_clear()         # a new print replaces the one being held
+        self.alert = None              # alerts were about the last print
         if self._skip_next or not self.server:
             if self._skip_next:
                 gcmd.respond_info("PrintWarden: bed check skipped for this print")
@@ -519,7 +536,12 @@ class PrintWarden:
         self._prompt(message + " Check the bed, then start the print or cancel it.")
 
     def _prompt(self, message):
-        """A dialog with the two choices, in Mainsail, Fluidd and HelixScreen."""
+        """A dialog with the two choices, in Mainsail, Fluidd and HelixScreen. Not
+        sent while a screen holds the lease: it shows the hold itself, from gate
+        and gate_message."""
+        if self._screen_active():
+            return
+        self._prompt_open = True
         raw = self.gcode.respond_raw
         raw("// action:prompt_begin %s" % PROMPT_TITLE)
         raw("// action:prompt_text %s" % message.replace("\n", " "))
@@ -527,10 +549,68 @@ class PrintWarden:
         raw("// action:prompt_footer_button Bed is clear, start|PRINTWARDEN_BED_OK|primary")
         raw("// action:prompt_show")
 
-    def _gate_clear(self):
-        if self.gate == "held":
+    def _prompt_end(self):
+        if self._prompt_open:
             self.gcode.respond_raw("// action:prompt_end")
+            self._prompt_open = False
+
+    def _gate_clear(self):
+        self._prompt_end()
         self.gate, self.gate_message, self._held = "idle", "", None
+
+    # --- printer screen: lease and alerts ---
+
+    def _screen_active(self, eventtime=None):
+        if eventtime is None:
+            eventtime = self.reactor.monotonic()
+        return bool(self._screen) and eventtime < self._screen_until
+
+    def _ep_screen(self, web_request):
+        """printer.printwarden.screen {client, lease}: a printer screen shows the
+        bed check and the alerts for LEASE seconds and renews it while it runs.
+        Lease 0 hands them back (a held print gets its web prompt again)."""
+        client = str(web_request.get_str("client", "screen")).strip()[:40] or "screen"
+        lease = web_request.get_float("lease", 300.0)
+        if not 0.0 <= lease <= 3600.0:
+            raise self.printer.command_error("PrintWarden: lease must be 0 to 3600 seconds")
+        if lease <= 0.0:
+            if client == self._screen:
+                self._screen, self._screen_until = "", 0.0
+                if self.gate == "held":
+                    self._prompt(self.gate_message
+                                 + " Check the bed, then start the print or cancel it.")
+        else:
+            self._screen = client
+            self._screen_until = self.reactor.monotonic() + lease
+            self._prompt_end()         # a web prompt already up moves to the screen
+        web_request.send({"screen": self._screen})
+
+    def _ep_alert(self, web_request):
+        """printer.printwarden.alert: the server hands the screen a detection alert
+        (title, text, severity info|warning|error, paused, kind), or the screen
+        clears it (clear=<id> or clear=all). A new alert replaces the one before,
+        so alerts never stack up on the screen."""
+        clear = str(web_request.get("clear", ""))
+        if clear:
+            if self.alert is not None and clear in ("all", str(self.alert["id"])):
+                self.alert = None
+            web_request.send({"alert": self.alert})
+            return
+        severity = str(web_request.get("severity", "warning"))
+        if severity not in ("info", "warning", "error"):
+            severity = "warning"
+        self._alert_id += 1
+        self.alert = {
+            "id": self._alert_id,
+            "title": str(web_request.get("title", "PrintWarden")).strip()[:200],
+            "text": str(web_request.get("text", "")).strip()[:1000],
+            "severity": severity,
+            "kind": str(web_request.get("kind", ""))[:40],
+            "paused": str(web_request.get("paused", "0")).lower() in ("1", "true"),
+            "time": time.time(),
+        }
+        logging.info("printwarden: alert for the screen: %s", self.alert["title"])
+        web_request.send({"alert": self.alert})
 
     def _release(self, gcmd):
         held = self._held
@@ -587,6 +667,9 @@ class PrintWarden:
             "gate_message": self.gate_message,
             "gate_result": self.gate_result,
             "gate_since": self.gate_since,
+            # The printer screen holding the lease ("" = none), and the alert it shows
+            "screen": self._screen if self._screen_active(eventtime) else "",
+            "alert": self.alert,
             "settings": settings,
             "setting_sources": sources,
         }

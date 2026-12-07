@@ -144,6 +144,7 @@ class FakePrinter:
         self.objects["print_stats"] = FakeStats()
         self.objects["toolhead"] = FakeToolhead()
         self.objects["pause_resume"] = FakePauseResume(self.objects["print_stats"])
+        self.objects["webhooks"] = FakeWebhooks()
         self.started = []
         self.resumed = []
         self.gcode.commands["SDCARD_PRINT_FILE"] = lambda g: self._start(g)
@@ -171,6 +172,38 @@ class FakePrinter:
 
     def fire(self, event):
         self.handlers[event]()
+
+
+class FakeWebhooks:
+    def __init__(self):
+        self.endpoints = {}
+
+    def register_endpoint(self, path, cb):
+        self.endpoints[path] = cb
+
+
+class FakeWebRequest:
+    def __init__(self, **params):
+        self.params = params
+        self.result = None
+
+    def get(self, key, default=None):
+        return self.params.get(key, default)
+
+    def get_str(self, key, default=None):
+        return str(self.params.get(key, default))
+
+    def get_float(self, key, default=None):
+        return float(self.params.get(key, default))
+
+    def send(self, data):
+        self.result = data
+
+
+def call(printer, path, **params):
+    req = FakeWebRequest(**params)
+    printer.objects["webhooks"].endpoints[path](req)
+    return req.result
 
 
 class FakeConfig:
@@ -429,6 +462,60 @@ def test_gate_hold_then_start(tmp_path, server):
     # Later RESUMEs go to the firmware's
     printer.gcode.commands["RESUME"](FakeGcmd())
     assert len(printer.resumed) == 1
+
+
+def test_screen_lease_takes_the_hold_prompt(tmp_path, server):
+    Handler.gate = {"action": "pause", "result": "not_clear"}
+    printer, pw = ready(tmp_path, {"server": server})
+    assert call(printer, "printwarden/screen", client="helixscreen", lease=300) == {
+        "screen": "helixscreen"}
+    start(printer)
+    st = pw.get_status()
+    assert st["gate"] == "held" and st["screen"] == "helixscreen"
+    assert not [r for r in printer.gcode.raw if "action:prompt" in r]
+    # The screen lets go while the print is held: the web prompt comes back
+    call(printer, "printwarden/screen", client="helixscreen", lease=0)
+    assert "// action:prompt_begin PrintWarden" in printer.gcode.raw
+    assert pw.get_status()["screen"] == ""
+    # A screen taking over an open web prompt closes it
+    call(printer, "printwarden/screen", client="helixscreen", lease=300)
+    assert printer.gcode.raw[-1] == "// action:prompt_end"
+    pw.cmd_PRINTWARDEN_BED_OK(FakeGcmd())
+    assert printer.started == ["cube.gcode"]
+    assert printer.gcode.raw.count("// action:prompt_end") == 1
+
+
+def test_screen_lease_runs_out(tmp_path):
+    printer, pw = make(tmp_path)
+    call(printer, "printwarden/screen", client="helixscreen", lease=300)
+    assert pw._screen_active()
+    pw._screen_until = printer.reactor.monotonic() - 1
+    assert pw.get_status()["screen"] == "" and not pw._screen_active()
+
+
+def test_alert_replaces_and_clears(tmp_path):
+    printer, pw = make(tmp_path)
+    assert pw.get_status()["alert"] is None
+    a1 = call(printer, "printwarden/alert", title="Possible print failure", text="cube at 40%",
+              severity="warning", kind="warning", paused="0")["alert"]
+    a2 = call(printer, "printwarden/alert", title="Print paused: likely failure",
+              text="cube at 41%", severity="error", kind="paused", paused="1")["alert"]
+    assert a2["id"] == a1["id"] + 1 and a2["paused"] is True and a1["paused"] is False
+    assert pw.get_status()["alert"]["title"] == "Print paused: likely failure"
+    # Clearing an older id leaves the newer alert
+    assert call(printer, "printwarden/alert", clear=str(a1["id"]))["alert"] == a2
+    assert call(printer, "printwarden/alert", clear=str(a2["id"]))["alert"] is None
+    call(printer, "printwarden/alert", title="x", severity="bogus")
+    assert pw.alert["severity"] == "warning"
+    assert call(printer, "printwarden/alert", clear="all")["alert"] is None
+
+
+def test_new_print_clears_the_alert(tmp_path):
+    printer, pw = make(tmp_path)
+    printer.fire("klippy:ready")
+    call(printer, "printwarden/alert", title="old")
+    start(printer)
+    assert pw.alert is None
 
 
 def test_gate_hold_bed_ok_and_cancel(tmp_path, server):
