@@ -86,6 +86,12 @@ is `check`. Run by hand without a print, the command reports what it found.
 
 ## Install
 
+**From HelixScreen:** with [Printer Plugins](https://github.com/DIEHARDave/helix-plugin-manager)
+on the screen, open its **HelixScreen** tab and tap **PrintWarden**, then
+**Install** (Zmod, FLSun T1, Snapmaker U1). It installs this plugin with
+the printer's own plugin system, Software Updates entry included. Or by
+hand:
+
 ### Zmod (AD5X, Creator 5 Pro)
 
 1. Add the section in
@@ -121,7 +127,9 @@ go in a `[printwarden]` section in `local.cfg`. To remove it:
 
 ### FLSUN T1 / T1 Pro
 
-As user `pi`, the same as other Klipper printers:
+With [FLSUN_Updater](https://github.com/DIEHARDave/deltakit-updater): turn
+on `printwarden-klipper` in its PLUGINS window. Or as user `pi`, the same as
+other Klipper printers:
 
 ```sh
 cd ~
@@ -144,6 +152,8 @@ The installer links the module, adds `[include printwarden.cfg]` to
 `printer.cfg` (a backup is kept as `printer.cfg.printwarden.bak`), adds the
 update entry to Software Updates and restarts Moonraker and Klipper. Other
 paths: set `PRINTER_DATA=...` and `KLIPPER_DIR=...` before the command.
+To remove it: `~/printwarden-klipper/klipper/uninstall.sh` (the clone, the
+pairing and the settings stay).
 
 ### Snapmaker U1 (paxx12's Extended Firmware)
 
