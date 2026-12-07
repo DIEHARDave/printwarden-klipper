@@ -17,6 +17,7 @@ case "$state" in
     printing|paused) echo "a print is $state; run this when the printer is idle" >&2; exit 1 ;;
 esac
 
+sh "${REPO_DIR}/helixscreen/link.sh" --remove /home/lava/printer_data/config || true
 rm -f "${EXTENDED}/klipper/printwarden.cfg"
 rm -f "${KLIPPER_DIR}/klippy/extras/printwarden.py"
 # The overlay flag only goes if install.sh set it (other plugins may need it).

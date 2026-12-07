@@ -26,3 +26,9 @@ do
     fi
 done
 echo "printwarden Klipper module links removed"
+for d in /opt/config /usr/data/config; do
+    if [ -d "$d/mod_data" ]; then
+        sh "$PLUGIN_DIR/helixscreen/link.sh" --remove "$d" || true
+        break
+    fi
+done

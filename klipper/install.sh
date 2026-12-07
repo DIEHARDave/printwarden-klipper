@@ -65,6 +65,10 @@ if ! grep -q '^\[include printwarden-klipper\.conf\]' "$MOONRAKER_CONF"; then
     printf '\n[include printwarden-klipper.conf]\n' >> "$MOONRAKER_CONF"
 fi
 
+msg "Linking the HelixScreen part (only where HelixScreen is installed)"
+sh "${REPO_DIR}/helixscreen/link.sh" "$CONFIG_DIR" \
+    || echo "The HelixScreen part was not linked; the printer part is installed."
+
 msg "Restarting Moonraker and Klipper"
 sudo systemctl restart moonraker
 state=$(curl -s -m 5 "http://127.0.0.1:7125/printer/objects/query?print_stats=state" 2> /dev/null \

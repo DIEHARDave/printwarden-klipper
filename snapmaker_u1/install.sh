@@ -54,6 +54,10 @@ msg "Linking printwarden.cfg into ${EXTENDED}/klipper"
 ln -sfn "${REPO_DIR}/printwarden.cfg" "${EXTENDED}/klipper/printwarden.cfg"
 chown -h lava:lava "${EXTENDED}/klipper/printwarden.cfg" 2> /dev/null || true
 
+msg "Linking the HelixScreen part"
+sh "${REPO_DIR}/helixscreen/link.sh" /home/lava/printer_data/config lava:lava \
+    || echo "The HelixScreen part was not linked; the printer part is installed."
+
 msg "Restarting Klipper"
 /etc/init.d/S60klipper restart
 

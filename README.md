@@ -109,8 +109,11 @@ su -s /bin/sh klipper -c "git clone https://github.com/DIEHARDave/printwarden-kl
 Then in the console:
 
 ```gcode
-ENABLE_PLUGIN NAME=printwarden
+ENABLE_PLUGIN NAME=printwarden ROOT=1
 ```
+
+`ROOT=1` links the [HelixScreen part](#helixscreen) (only where HelixScreen
+is installed); without it you get the printer part alone.
 
 Kiln adds the update entry to Software Updates by itself. Your own options
 go in a `[printwarden]` section in `local.cfg`. To remove it:
@@ -213,12 +216,51 @@ The state is in `printer.printwarden`, so Fluidd, Mainsail, HelixScreen
 and the server can all read it: `version`, `platform`, `paired`, `server`,
 `printer_name`, `server_ok`, `server_checked`, `last_error`, `gate`
 (`idle`, `checking` or `held`), `gate_message`, `gate_result`,
-`gate_since`, `settings`, `setting_sources`.
+`gate_since`, `settings`, `setting_sources`, `screen` (the printer screen
+holding the lease, or empty) and `alert` (the last alert for that screen, or
+null).
+
+## HelixScreen
+
+On a printer with [HelixScreen](https://github.com/prestonbrown/helixscreen),
+the installers also add a HelixScreen plugin (`helixscreen/printwarden`). It
+shows PrintWarden's failure detection alerts and the bed check as one
+HelixScreen screen, instead of console error pop-ups that stack and a
+web-style prompt:
+
+![A paused print on the PrintWarden screen](docs/screenshots/helixscreen-alert-paused.png)
+
+| Shown | Buttons |
+|---|---|
+| A failure alert while printing | Not a failure, Close, Cancel print |
+| A print PrintWarden paused | Not a failure, Close, Cancel print, Resume |
+| The bed check holding a print | Later, Cancel print, Bed is clear, start |
+
+A new alert replaces the one on screen. **Not a failure** stops PrintWarden's
+alerts for the rest of the print. **Cancel print** asks first. A print resumed
+or cancelled elsewhere closes the screen. Discord notices are unchanged.
+
+Turn it on in HelixScreen: **Settings > Plugins > PrintWarden**, and approve
+its permissions (`gcode` for the buttons, `moonraker_write` for the screen
+lease, `http` for Not a failure). Installed HelixScreen after this plugin?
+Run the installer again (Kiln: `ENABLE_PLUGIN NAME=printwarden ROOT=1`).
+
+How it works: the screen plugin holds a lease, `printer.printwarden.screen`
+`{client, lease}` (300 s, renewed every 240 s). While it lasts, this plugin
+sends no action prompt for the bed check, and the PrintWarden server sends
+its alerts to `printer.printwarden.alert` instead of the console. If
+HelixScreen stops, the lease runs out and the prompt and console lines come
+back. The plugin's setting **Show PrintWarden alerts and the bed check on
+this screen** off hands the lease back at once.
+
+After an update, HelixScreen picks up the new screen files when it restarts
+(the printer restart after an update does that on most printers).
 
 ## Development
 
 ```sh
 python -m pytest tests
+lua tests/helixscreen_harness.lua      # the HelixScreen plugin, against a fake helix API
 ```
 
 The module uses only the standard library and Python 3.7 syntax. Klipper

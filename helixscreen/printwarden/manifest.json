@@ -1,0 +1,14 @@
+{
+  "id": "printwarden",
+  "name": "PrintWarden",
+  "version": "0.1.0-dev",
+  "author": "DIEHARDave",
+  "description": "PrintWarden on the printer screen: the failure detection alerts and the bed check at print start, as one screen dialog instead of console errors and web prompts. Part of printwarden-klipper, which installs it where HelixScreen is.",
+  "helix_version": ">=1.1.0",
+  "permissions": ["gcode", "http", "moonraker_write"],
+  "updates": {"entry": "printwarden", "repo": "DIEHARDave/printwarden-klipper", "path": "helixscreen/printwarden"},
+  "memory_mb": 1,
+  "settings": [
+    {"key": "own_dialog", "type": "bool", "label": "Show PrintWarden alerts and the bed check on this screen (off: web prompt and console)", "default": true}
+  ]
+}

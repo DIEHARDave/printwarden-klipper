@@ -55,8 +55,24 @@ zmod_install() {
     echo "printwarden installed"
 }
 
+zmod_config() {
+    # /opt/config and /usr/data/config are the same folder on Zmod
+    for d in /opt/config /usr/data/config; do
+        if [ -d "$d/mod_data" ]; then
+            echo "$d"
+            return
+        fi
+    done
+}
+
 if [ -d /usr/data/zmod ]; then
     zmod_install
+    # The HelixScreen part, where HelixScreen is installed
+    config=$(zmod_config)
+    if [ -n "$config" ]; then
+        sh "$PLUGIN_DIR/helixscreen/link.sh" "$config" \
+            || echo "printwarden: the HelixScreen part was not linked (the printer part is installed)" >&2
+    fi
 else
     echo "install.sh is for Zmod. Other Klipper printers: klipper/install.sh (see README)" >&2
     exit 1

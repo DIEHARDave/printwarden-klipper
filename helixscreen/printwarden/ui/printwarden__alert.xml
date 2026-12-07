@@ -1,0 +1,62 @@
+<?xml version="1.0"?>
+<component>
+  <!-- PrintWarden's one dialog: a failure detection alert, or the bed check
+       holding a print before it starts. A new alert replaces the text on it,
+       so alerts never stack. printwarden__severity is 2 for an error (the
+       print was paused or is likely failing), 1 for a warning. -->
+  <view extends="overlay_panel" title="PrintWarden" bg_color="#card_bg">
+    <lv_obj name="printwarden__content"
+            width="100%" flex_grow="1" style_pad_all="#space_md" style_pad_gap="#space_md" flex_flow="column"
+            scrollable="true">
+      <lv_label name="printwarden__title_error"
+                width="100%" bind_text="printwarden__title" long_mode="wrap" style_text_font="#font_heading"
+                style_text_color="#danger">
+        <bind_flag_if_not_eq subject="printwarden__severity" flag="hidden" ref_value="2"/>
+      </lv_label>
+      <lv_label name="printwarden__title_warning"
+                width="100%" bind_text="printwarden__title" long_mode="wrap" style_text_font="#font_heading"
+                style_text_color="#text">
+        <bind_flag_if_eq subject="printwarden__severity" flag="hidden" ref_value="2"/>
+      </lv_label>
+      <lv_label name="printwarden__text"
+                width="100%" bind_text="printwarden__text" long_mode="wrap" style_text_font="#font_body"
+                style_text_color="#text"/>
+      <lv_label name="printwarden__note"
+                width="100%" bind_text="printwarden__note" long_mode="wrap" style_text_font="#font_small"
+                style_text_color="#text_muted"/>
+      <lv_obj name="printwarden__spacer" width="100%" flex_grow="1" style_bg_opa="0" style_border_width="0"
+              scrollable="false" clickable="false"/>
+      <lv_obj name="printwarden__actions"
+              width="100%" height="content" flex_flow="row_wrap" style_pad_all="0" style_pad_gap="#space_xs"
+              style_flex_main_place="end" style_bg_opa="0" style_border_width="0" scrollable="false">
+        <lv_button name="printwarden__btn_ignore" width="content" height="content" style_pad_all="#space_sm">
+          <bind_flag_if_eq subject="printwarden__show_ignore" flag="hidden" ref_value="0"/>
+          <event_cb trigger="clicked" callback="plugin_event" user_data="printwarden__ignore"/>
+          <lv_label text="Not a failure" style_text_font="#font_body" style_text_color="#text"/>
+        </lv_button>
+        <lv_button name="printwarden__btn_close" width="content" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="printwarden__close"/>
+          <lv_label bind_text="printwarden__close_label" style_text_font="#font_body" style_text_color="#text"/>
+        </lv_button>
+        <lv_button name="printwarden__btn_cancel" width="content" height="content" style_pad_all="#space_sm"
+                   style_bg_color="#danger">
+          <bind_flag_if_eq subject="printwarden__show_cancel" flag="hidden" ref_value="0"/>
+          <event_cb trigger="clicked" callback="plugin_event" user_data="printwarden__cancel"/>
+          <lv_label text="Cancel print" style_text_font="#font_body" style_text_color="#text"/>
+        </lv_button>
+        <lv_button name="printwarden__btn_resume" width="content" height="content" style_pad_all="#space_sm"
+                   style_bg_color="#primary">
+          <bind_flag_if_eq subject="printwarden__show_resume" flag="hidden" ref_value="0"/>
+          <event_cb trigger="clicked" callback="plugin_event" user_data="printwarden__resume"/>
+          <lv_label text="Resume" style_text_font="#font_body" style_text_color="#text"/>
+        </lv_button>
+        <lv_button name="printwarden__btn_start" width="content" height="content" style_pad_all="#space_sm"
+                   style_bg_color="#primary">
+          <bind_flag_if_eq subject="printwarden__show_start" flag="hidden" ref_value="0"/>
+          <event_cb trigger="clicked" callback="plugin_event" user_data="printwarden__start"/>
+          <lv_label text="Bed is clear, start" style_text_font="#font_body" style_text_color="#text"/>
+        </lv_button>
+      </lv_obj>
+    </lv_obj>
+  </view>
+</component>
