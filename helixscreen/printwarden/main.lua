@@ -35,6 +35,7 @@ local generation = 0         -- bumps on every restart, so stale async work stop
 local subscription = nil
 local lease_timer = nil
 local claim_queued = false
+local recheck_queued = false
 local status = {}            -- {printwarden = {...}, print_stats = {...}}
 
 local dialog = nil           -- the overlay handle
@@ -180,8 +181,10 @@ local function refresh()
     end
     local state = print_state()
     -- Dealt with somewhere else (Mainsail, the PrintWarden page, the printer):
-    -- a paused alert ends once the print runs again or is over.
-    if a.paused and state ~= "paused" and state ~= "" then
+    -- a paused alert ends once the print runs again or is over, and any alert
+    -- ends once the print is over.
+    local over = state == "complete" or state == "cancelled" or state == "standby"
+    if (a.paused and state ~= "paused" and state ~= "") or over then
         if kind == KIND_ALERT then close_dialog() end
         if a.id == alert_id or kind == KIND_NONE then
             alert_id = a.id
@@ -264,7 +267,7 @@ local function stop()
     generation = generation + 1
     if subscription then subscription:cancel() end
     if lease_timer then lease_timer:cancel() end
-    subscription, lease_timer, claim_queued = nil, nil, false
+    subscription, lease_timer, claim_queued, recheck_queued = nil, nil, false, false
     close_dialog()
 end
 
@@ -277,6 +280,32 @@ local function merge(update, snapshot)
         end
         status[obj] = cur
     end
+end
+
+-- HelixScreen turns a JSON null into nil, and a nil field is missing from the
+-- update, so an alert cleared on the printer (the PrintWarden page, a new print,
+-- another screen) would stay here. Read the fields that can be null again after
+-- each printwarden update; it changes rarely.
+local NULLABLE = { "alert", "gate_since", "gate_message" }
+
+local function recheck()
+    recheck_queued = false
+    local gen = generation
+    local res = unwrap(helix.moonraker.query({ [OBJECT] = NULLABLE }))
+    if gen ~= generation then return end
+    local found = type(res) == "table" and (res.status or res) or {}
+    local fields = found[OBJECT]
+    if type(fields) ~= "table" then return end
+    local cur = status[OBJECT] or {}
+    for _, k in ipairs(NULLABLE) do cur[k] = fields[k] end
+    status[OBJECT] = cur
+    refresh()
+end
+
+local function queue_recheck()
+    if recheck_queued then return end
+    recheck_queued = true
+    helix.timer.after(10, recheck)
 end
 
 local function start()
@@ -304,6 +333,7 @@ local function start()
         if gen ~= generation then return end
         merge(update, snapshot)
         refresh()
+        if not snapshot and type((update or {})[OBJECT]) == "table" then queue_recheck() end
     end)
     claim()
     lease_timer = helix.timer.every(RENEW_MS, claim)

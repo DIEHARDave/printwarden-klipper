@@ -75,7 +75,7 @@ local function new_world(opts)
             end,
             query = function(want)
                 local st = {}
-                if opts.plugin ~= false then st.printwarden = { version = "0.1.0" } else st.printwarden = {} end
+                if opts.plugin ~= false then st.printwarden = W.query_pw or { version = "0.1.0" } else st.printwarden = {} end
                 return { jsonrpc = "2.0", id = 1, result = { status = st } }
             end,
             subscribe = function(objects, fn)
@@ -261,6 +261,27 @@ do
     load_plugin()
     check(W2.subscribed == nil, "off: no subscription")
     check(W2.calls_with("printer.printwarden.screen helixscreen 0") == 1, "off: lease handed back")
+end
+
+-- 9. Cleared on the printer (JSON null arrives as a missing field): read again, closed.
+do
+    print("-- cleared elsewhere")
+    local W = new_world()
+    load_plugin()
+    W.push({ printwarden = copy(BASE, { alert = WARN_ALERT }), print_stats = { state = "printing" } }, true)
+    check(W.dialog.is_open(), "shown")
+    W.push({ printwarden = {} })
+    check(W.dialog.is_open(), "an empty update alone changes nothing")
+    W.query_pw = { gate_message = "", gate_since = 0 }   -- alert is null now
+    W.run_after()
+    check(not W.dialog.is_open(), "closed after reading the alert again")
+    -- A print that goes on, then ends: its alert ends with it.
+    local W2 = new_world()
+    load_plugin()
+    W2.push({ printwarden = copy(BASE, { alert = WARN_ALERT }), print_stats = { state = "printing" } }, true)
+    W2.push({ print_stats = { state = "complete" } })
+    check(not W2.dialog.is_open(), "closed when the print is over")
+    check(W2.calls_with("printer.printwarden.alert clear=1") == 1, "and cleared")
 end
 
 print(failures == 0 and "ALL OK" or (failures .. " FAILED"))
