@@ -1,7 +1,7 @@
 {
   "id": "printwarden",
   "name": "PrintWarden",
-  "version": "0.1.0-dev",
+  "version": "0.1.0",
   "author": "DIEHARDave",
   "description": "PrintWarden on the printer screen: the failure detection alerts and the bed check at print start, as one screen dialog instead of console errors and web prompts. Part of printwarden-klipper, which installs it where HelixScreen is.",
   "helix_version": ">=1.1.0",
