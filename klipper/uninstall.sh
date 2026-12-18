@@ -2,7 +2,7 @@
 # Removes what klipper/install.sh added: the module links, the printer.cfg
 # include, the printwarden.cfg link, the Moonraker update entry and the
 # HelixScreen part. Leaves the clone, the pairing (printwarden.json) and the
-# saved settings in place. FLSUN_Updater runs it when the plugin is turned
+# saved settings in place. DeltaKit Updater runs it when the plugin is turned
 # off. Run it as the user Klipper runs as (not root).
 #
 #   ~/printwarden-klipper/klipper/uninstall.sh

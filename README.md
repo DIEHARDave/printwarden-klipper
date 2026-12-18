@@ -127,7 +127,7 @@ go in a `[printwarden]` section in `local.cfg`. To remove it:
 
 ### FLSUN T1 / T1 Pro
 
-With [FLSUN_Updater](https://github.com/DIEHARDave/deltakit-updater): turn
+With [DeltaKit Updater](https://github.com/DIEHARDave/deltakit-updater): turn
 on `printwarden-klipper` in its PLUGINS window. Or as user `pi`, the same as
 other Klipper printers:
 
