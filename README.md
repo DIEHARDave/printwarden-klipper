@@ -1,5 +1,9 @@
 # PrintWarden printer plugin (printwarden-klipper)
 
+> **Parts:** the printers, boards, readers and other gear that go with this project are listed at [projects.die-hard.net/gear](https://projects.die-hard.net/gear) (Amazon affiliate links).
+
+> **Part of PrintWarden:** the server, and the Pegboard tools that come with it, are at [github.com/DIEHARDave/PrintWarden](https://github.com/DIEHARDave/PrintWarden). Try the monitor in your browser with [Pegboard Online](https://projects.die-hard.net/tools).
+
 The printer side of [PrintWarden](https://github.com/DIEHARDave/PrintWarden).
 
 The PrintWarden server watches your printers from outside, through Moonraker
@@ -86,7 +90,7 @@ is `check`. Run by hand without a print, the command reports what it found.
 
 ## Install
 
-**From HelixScreen:** with [Printer Plugins](https://github.com/DIEHARDave/helix-plugin-manager)
+**From HelixScreen:** with [Helix Plugins Manager](https://github.com/DIEHARDave/helix-plugin-manager)
 on the screen, open its **HelixScreen** tab and tap **PrintWarden**, then
 **Install** (Zmod, FLSun T1, Snapmaker U1). It installs this plugin with
 the printer's own plugin system, Software Updates entry included. Or by
