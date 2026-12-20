@@ -14,8 +14,8 @@ while it does.
 
 > **Status: early (0.1.0).** It pairs with the server, keeps its
 > settings, reports its state and asks the server about the bed before each
-> print. The server's empty-bed check itself and the timelapse checks come
-> next; see the
+> print: the server compares the camera picture with its pictures of the
+> empty bed. The timelapse checks come next; see the
 > [plan](https://github.com/DIEHARDave/PrintWarden/blob/main/docs/printer-plugin-plan.md).
 
 ## Bed check at print start
