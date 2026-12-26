@@ -19,6 +19,11 @@ PRINTER_DATA="${PRINTER_DATA:-${HOME}/printer_data}"
 KLIPPER_DIRS="${KLIPPER_DIR:-${HOME}/klipper-upstream ${HOME}/klipper}"
 CONFIG_DIR="${PRINTER_DATA}/config"
 PRINTER_CFG="${CONFIG_DIR}/printer.cfg"
+# Where plugins' [include] lines go on FLSun printers with DeltaKit Klipper; the
+# DeltaKit Updater makes this file. Without it, they go in printer.cfg.
+PLUGIN_INCLUDES="${CONFIG_DIR}/deltakit_plugin_includes.cfg"
+INCLUDE_CFG="$PRINTER_CFG"
+[ ! -f "$PLUGIN_INCLUDES" ] || INCLUDE_CFG="$PLUGIN_INCLUDES"
 MOONRAKER_CONF="${CONFIG_DIR}/moonraker.conf"
 INCLUDE="[include printwarden.cfg]"
 SAVE_MARK="#*# <---------------------- SAVE_CONFIG ---------------------->"
@@ -44,15 +49,15 @@ for klipper in $KLIPPER_DIRS; do
 done
 [ "$linked" = 1 ] || die "no Klipper found in ${KLIPPER_DIRS} (set KLIPPER_DIR)"
 
-msg "Including printwarden.cfg in printer.cfg"
+msg "Including printwarden.cfg in $(basename "$INCLUDE_CFG")"
 ln -sfn "${REPO_DIR}/printwarden.cfg" "${CONFIG_DIR}/printwarden.cfg"
-if ! grep -qF "$INCLUDE" "$PRINTER_CFG"; then
-    cp "$PRINTER_CFG" "${PRINTER_CFG}.printwarden.bak"
+if ! grep -qsF "$INCLUDE" "$PRINTER_CFG" "$PLUGIN_INCLUDES"; then
+    cp "$INCLUDE_CFG" "${INCLUDE_CFG}.printwarden.bak"
     # Above SAVE_CONFIG's block, which must stay last.
     awk -v inc="$INCLUDE" -v mark="$SAVE_MARK" '
         !done && index($0, mark) == 1 { print inc; print ""; done = 1 }
         { print }
-        END { if (!done) { print ""; print inc } }' "${PRINTER_CFG}.printwarden.bak" > "$PRINTER_CFG"
+        END { if (!done) { print ""; print inc } }' "${INCLUDE_CFG}.printwarden.bak" > "$INCLUDE_CFG"
 fi
 
 msg "Adding the Moonraker update manager entry"
