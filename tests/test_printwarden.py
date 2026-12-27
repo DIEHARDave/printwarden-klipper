@@ -360,7 +360,7 @@ def test_pair_and_hello(tmp_path, server):
     path, body = Handler.received[0]
     assert path == "/api/plugin/hello"
     assert body["printer_name"] == "AD5X-1" and body["version"] == printwarden.VERSION
-    assert body["settings"] == {"unreachable": "continue"}
+    assert body["settings"] == {"unreachable": "continue", "printer_ai": "off"}
     st = pw.get_status()
     assert st["paired"] and st["server"] == server and st["server_ok"] is True
     assert pw.server_info["server_version"] == "0.6.0"

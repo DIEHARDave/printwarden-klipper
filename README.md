@@ -198,6 +198,7 @@ PRINTWARDEN_PAIR SERVER=http://192.168.1.10:8095 NAME=AD5X-1
 | Setting | Values | Default | What it does |
 |---|---|---|---|
 | `unreachable` | `continue`, `pause` | `continue` | What happens when PrintWarden can't be reached at a print start. `continue`: a warning in the console, and the print runs. `pause`: the print is held before it starts, as above, until you start or cancel it. |
+| `printer_ai` | `off`, `alert`, `pause` | `off` | The printer's own AI detection, see below. PrintWarden sets it from its own settings page, so change it there. |
 
 Change a setting with:
 
@@ -213,12 +214,33 @@ own `[printwarden]` section. A saved value takes precedence over that.
 `PRINTWARDEN_STATUS` shows the server, whether it answered, and each
 setting with where its value came from.
 
+## The printer's own AI detection (Sovol M1D)
+
+The M1D has a spaghetti detection of its own. It pauses the print, but tells
+nobody, starts checking during heat-up, and is turned off after every print.
+The plugin wraps its `SPAGHETTI_DETECTED` macro (Sovol's files stay as they
+are). With `printer_ai` set to:
+
+* **`alert`**: PrintWarden saves the camera picture and notifies you; the print
+  continues.
+* **`pause`**: the same, and Sovol's macro pauses the print.
+* **`off`**: the plugin leaves it alone, so it works as Sovol made it. The same
+  goes for a printer that isn't paired with PrintWarden.
+
+With `alert` and `pause` the plugin turns the detection on for each print once
+the first layer starts (without layer info from the slicer: after 4 minutes of
+extruding), and ignores what it reports before that. It reports at most once per
+print, or once more after a pause.
+
+If the alert can't be delivered, `unreachable` decides: `continue` shows a
+warning in the console, `pause` lets Sovol's macro pause the print.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `PRINTWARDEN_STATUS` | Plugin version, server and settings |
-| `PRINTWARDEN_SET UNREACHABLE=continue\|pause` | Change a setting |
+| `PRINTWARDEN_SET UNREACHABLE=continue\|pause` | Change a setting (also `PRINTER_AI=off\|alert\|pause`) |
 | `PRINTWARDEN_PAIR SERVER=<url> [NAME=<printer>]` | Pair with a PrintWarden server |
 | `PRINTWARDEN_UNPAIR` | Forget the server |
 | `PRINTWARDEN_BED_OK` | Start the held print; with none held, skip the check for the next print |
@@ -231,8 +253,9 @@ and the server can all read it: `version`, `platform`, `paired`, `server`,
 `printer_name`, `server_ok`, `server_checked`, `last_error`, `gate`
 (`idle`, `checking` or `held`), `gate_message`, `gate_result`,
 `gate_since`, `settings`, `setting_sources`, `screen` (the printer screen
-holding the lease, or empty) and `alert` (the last alert for that screen, or
-null).
+holding the lease, or empty), `alert` (the last alert for that screen, or
+null) and `printer_ai` (`sovol` when the printer's own AI detection can be
+handled, or empty).
 
 ## HelixScreen
 

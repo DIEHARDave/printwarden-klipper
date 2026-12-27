@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 import urllib.error
@@ -30,10 +31,15 @@ VERSION = "0.1.0"
 # numbers: the setting explains itself in variables.cfg, and a new mode is a
 # new word. The first is the default.
 UNREACHABLE_MODES = ("continue", "pause")
+# The printer's own AI detection. off: PrintWarden leaves it alone (it works as
+# the firmware made it), which is also the default until the server sets a mode,
+# so a server that doesn't know about it never takes the firmware's pause away.
+PRINTER_AI_MODES = ("off", "alert", "pause")
 VARIABLE_PREFIX = "printwarden_"
 SETTINGS = {
     # name: (allowed words, default)
     "unreachable": (UNREACHABLE_MODES, "continue"),
+    "printer_ai": (PRINTER_AI_MODES, "off"),
 }
 
 STATE_FILE = "printwarden.json"
@@ -52,6 +58,25 @@ HELLO_RETRY = 60.0       # seconds before saying hello again after a failure
 START_COMMANDS = ("_ZSDCARD_PRINT_FILE", "SDCARD_PRINT_FILE_WITH_PARAMETERS", "SDCARD_PRINT_FILE")
 PROMPT_TITLE = "PrintWarden"
 CAMERA_SETTLE = 1.5      # seconds after a Z move before the picture
+
+# Sovol M1D: its spaghetti monitor is a program of its own that runs this macro
+# when it is sure. It reports once per print (until it is restarted), checks
+# during heat-up too, and Sovol's macros turn it off after every print.
+SOVOL_AI_MACRO = "SPAGHETTI_DETECTED"
+SOVOL_AI_LOG = "/home/sovol/klipper/bed_ai/spaghetti_monitor.log"
+SOVOL_AI_REASON = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[AI\]\[ACTION\] confirmed [^:]*: (\w+);", re.M)
+SOVOL_AI_REASON_AGE = 60.0   # an older log line is about another detection
+# Sovol's [gcode_shell_command] sections. SPAGHETTI_MONITOR ENABLE=1 runs them
+# inside the G-code queue, which stops the nozzle on the part for seconds, so
+# the plugin runs the same commands in a thread.
+SOVOL_AI_COMMANDS = {"check": "camera_health_check", "start": "spaghetti_monitor_start",
+                     "stop": "spaghetti_monitor_stop"}
+CAMERA_CHECK_OK = (0, 3)     # 3 = camera fine, but its result could not be saved
+PRINTER_AI_POLL = 5.0
+PRINTER_AI_RETRY = 60.0      # seconds before trying a failed start again
+PRINTER_AI_TRIES = 3
+PRINTER_AI_EXTRUDE_S = 240.0 # without layer info: this much print_duration (purging counts)
 
 
 def detect_platform():
@@ -126,6 +151,16 @@ class PrintWarden:
         # The server's last detection alert, for the screen (None = nothing to show)
         self.alert = None
         self._alert_id = 0
+        # The printer's own AI detection: "" = none this plugin knows, or "sovol"
+        self.printer_ai = ""
+        self._orig_ai = None       # the firmware's macro this plugin wraps
+        self._ai_pass = False      # run the firmware's macro as it is, once
+        self._ai_commands = {}
+        self._ai_timer = None
+        self._ai_busy = False      # a start is running in its thread
+        self._ai_on = False        # this plugin turned it on for this print
+        self._ai_tries = 0
+        self._ai_next_try = 0.0
 
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
@@ -217,6 +252,7 @@ class PrintWarden:
 
     def _handle_ready(self):
         self._wrap_commands()
+        self._wrap_printer_ai()
         self.hello()
 
     def _wrap_commands(self):
@@ -253,7 +289,7 @@ class PrintWarden:
         body = {
             "printer_name": self.printer_name, "version": VERSION, "platform": self.platform,
             "settings": {k: self.setting(k)[0] for k in SETTINGS},
-            "capabilities": ["status", "gate"],
+            "capabilities": ["status", "gate"] + (["printer_ai"] if self.printer_ai else []),
         }
         url = self.server + "/api/plugin/hello"
 
@@ -340,6 +376,181 @@ class PrintWarden:
                 return False, {}, "no answer in %.0f s" % self.timeout
             self.reactor.pause(now + GATE_POLL)
         return box["r"]
+
+    # --- the printer's own AI detection (Sovol M1D) ---
+
+    def _wrap_printer_ai(self):
+        """Wrap the macro Sovol's spaghetti monitor runs, so what it finds also
+        reaches PrintWarden. Sovol's files stay as they are."""
+        handlers = getattr(self.gcode, "ready_gcode_handlers", {})
+        if self._orig_ai is not None or SOVOL_AI_MACRO not in handlers:
+            return
+        commands = {}
+        for key, section in SOVOL_AI_COMMANDS.items():
+            obj = self.printer.lookup_object("gcode_shell_command " + section, None)
+            command = getattr(obj, "command", None)
+            if not command:
+                logging.warning("printwarden: no [gcode_shell_command %s]: the printer's own"
+                                " AI detection is left alone", section)
+                return
+            commands[key] = (list(command), float(getattr(obj, "timeout", 10.0)))
+        self._ai_commands = commands
+        self._orig_ai = self.gcode.register_command(SOVOL_AI_MACRO, None)
+        self.gcode.register_command(SOVOL_AI_MACRO, self.cmd_printer_ai,
+                                    desc="The printer's own AI saw spaghetti; PrintWarden is told")
+        self.printer_ai = "sovol"
+        self._ai_timer = self.reactor.register_timer(
+            self._ai_check, self.reactor.monotonic() + PRINTER_AI_POLL)
+
+    def _ai_mode(self):
+        """The mode in effect: without a server nobody would get an alert, so the
+        detection stays the firmware's."""
+        return self.setting("printer_ai")[0] if self.server else "off"
+
+    def _stats(self):
+        stats = self.printer.lookup_object("print_stats", None)
+        return stats.get_status(self.reactor.monotonic()) if stats is not None else {}
+
+    def _print_begun(self):
+        """Is the part itself being printed? Heat-up and the start macro count as
+        "printing" too: layer 1 on, or without layer info after a while of
+        extruding (purging counts there)."""
+        st = self._stats()
+        if st.get("state") != "printing":
+            return False
+        info = st.get("info") or {}
+        if info.get("total_layer"):
+            return (info.get("current_layer") or 0) >= 1
+        return (st.get("print_duration") or 0.0) >= PRINTER_AI_EXTRUDE_S
+
+    def _ai_new_print(self):
+        self._ai_on, self._ai_tries, self._ai_next_try = False, 0, 0.0
+
+    def _ai_check(self, eventtime):
+        """Turn the detection on once per print, when the part is being printed. It
+        is restarted if it was on already: a report made during heat-up would
+        otherwise be its only one for this print."""
+        if self._stats().get("state") not in ("printing", "paused"):
+            self._ai_new_print()
+        elif (self._ai_mode() != "off" and not self._ai_on and not self._ai_busy
+              and self._ai_tries < PRINTER_AI_TRIES and eventtime >= self._ai_next_try
+              and self._print_begun()):
+            self._ai_busy = True
+            self._ai_tries += 1
+            self._ai_next_try = eventtime + PRINTER_AI_RETRY
+            self._ai_thread(("check", "stop", "start"), self._ai_started)
+        return eventtime + PRINTER_AI_POLL
+
+    def _ai_thread(self, keys, done):
+        """Run Sovol's commands one after the other in a thread, up to the first that
+        fails; done(error) then runs in Klipper."""
+        def run():
+            err = ""
+            for key in keys:
+                command, timeout = self._ai_commands[key]
+                try:
+                    code = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          timeout=timeout).returncode
+                except (OSError, subprocess.SubprocessError) as e:
+                    err = "%s: %s" % (SOVOL_AI_COMMANDS[key], e)
+                    break
+                if code not in (CAMERA_CHECK_OK if key == "check" else (0,)):
+                    err = "%s failed (%d)" % (SOVOL_AI_COMMANDS[key], code)
+                    break
+            self.reactor.register_async_callback(lambda et: done(err))
+
+        threading.Thread(target=run, name="printwarden-ai", daemon=True).start()
+
+    def _ai_started(self, err):
+        self._ai_busy = False
+        if err:
+            logging.warning("printwarden: the printer's AI detection did not start: %s", err)
+            if self._ai_tries >= PRINTER_AI_TRIES:
+                self.gcode.respond_info("PrintWarden: the printer's own AI detection could not"
+                                        " be turned on for this print (%s)" % err)
+            return
+        if self._ai_mode() == "off" or not self._printing():
+            self._ai_stop()        # the print ended, or the setting changed, meanwhile
+            return
+        self._ai_on = True
+        logging.info("printwarden: the printer's AI detection is on")
+        self._ai_save_switch(True)
+
+    def _ai_stop(self):
+        self._ai_on = False
+        self._ai_thread(("stop",), lambda err: self._ai_save_switch(False))
+
+    def _ai_save_switch(self, on):
+        """Sovol's screen shows its switch from this variable."""
+        if self.save_variables is None:
+            return
+        try:
+            self.gcode.run_script("SAVE_VARIABLE VARIABLE=spaghetti_detection VALUE=%s" % on)
+        except Exception:
+            logging.exception("printwarden: could not save spaghetti_detection")
+
+    def _ai_reason(self):
+        """Why Sovol's monitor ran the macro (classification_4_of_5 or
+        seg_failed_4_consecutive), from its log: the macro gets no parameters."""
+        try:
+            with open(SOVOL_AI_LOG, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 8192))
+                found = SOVOL_AI_REASON.findall(f.read().decode("utf-8", "replace"))
+            when, reason = found[-1]
+            age = time.time() - time.mktime(time.strptime(when, "%Y-%m-%d %H:%M:%S"))
+            return reason if abs(age) <= SOVOL_AI_REASON_AGE else ""
+        except (OSError, IndexError, ValueError, OverflowError):
+            return ""
+
+    def cmd_printer_ai(self, gcmd):
+        mode = self._ai_mode()
+        if self._ai_pass or mode == "off" or self._stats().get("state") != "printing":
+            self._orig_ai(gcmd)
+            return
+        if not self._print_begun():
+            gcmd.respond_info("PrintWarden: the printer's AI reported a problem before the part"
+                              " was being printed; ignored")
+            return
+        # In a thread: this runs in the G-code queue, and waiting would stop the nozzle
+        body = {"printer_name": self.printer_name, "version": VERSION, "source": self.printer_ai,
+                "reason": self._ai_reason(), "file": self._print_file(), "action": mode}
+        url = self.server + "/api/plugin/printer-ai"
+
+        def run():
+            ok, info, err = self._post(url, body)
+            self.reactor.register_async_callback(
+                lambda et: self._ai_reported(mode, ok and bool(info.get("ok")), err))
+
+        threading.Thread(target=run, name="printwarden-ai", daemon=True).start()
+        if mode == "pause":
+            self._orig_ai(gcmd)
+            return
+        gcmd.respond_info("PrintWarden: the printer's AI may have seen spaghetti. The print"
+                          " continues (printer_ai is set to alert).")
+
+    def _ai_reported(self, mode, ok, err):
+        self.server_ok, self.server_checked = ok, time.time()
+        self.last_error = "" if ok else err or "the report was refused"
+        if ok:
+            return
+        logging.warning("printwarden: the printer AI's report was not delivered: %s",
+                        self.last_error)
+        if mode != "alert":
+            return
+        # Nobody was told: the same choice as for a bed check nobody could make
+        if self.setting("unreachable")[0] == "pause" and self._stats().get("state") == "printing":
+            self._ai_pass = True
+            try:
+                self.gcode.run_script(SOVOL_AI_MACRO)
+            except Exception:
+                logging.exception("printwarden: %s failed", SOVOL_AI_MACRO)
+            finally:
+                self._ai_pass = False
+            return
+        self.gcode.respond_info("PrintWarden could not be reached (%s), so no alert was sent:"
+                                " check the print." % self.last_error)
 
     # --- the bed's height, for pictures and checks taken with the bed in view ---
 
@@ -468,6 +679,7 @@ class PrintWarden:
         """Run the start command it replaced; start commands it runs in turn pass
         through without a second check."""
         self._starting += 1
+        self._ai_new_print()
         try:
             self._orig_start[name](gcmd)
         finally:
@@ -670,6 +882,8 @@ class PrintWarden:
             # The printer screen holding the lease ("" = none), and the alert it shows
             "screen": self._screen if self._screen_active(eventtime) else "",
             "alert": self.alert,
+            # The printer's own AI detection PrintWarden can handle ("" = none)
+            "printer_ai": self.printer_ai,
             "settings": settings,
             "setting_sources": sources,
         }
@@ -712,6 +926,8 @@ class PrintWarden:
             raise gcmd.error("Nothing to set. Settings: %s" % ", ".join(
                 "%s=%s" % (k.upper(), "|".join(w)) for k, (w, _d) in SETTINGS.items()))
         gcmd.respond_info("\n".join(changed))
+        if self._ai_on and self._ai_mode() == "off":
+            self._ai_stop()
         self.hello()
 
     cmd_PRINTWARDEN_PAIR_help = "Pair with a PrintWarden server: SERVER=http://host:8095 NAME=<printer>"
