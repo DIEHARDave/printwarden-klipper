@@ -20,6 +20,21 @@ MOONRAKER_CONF="${CONFIG_DIR}/moonraker.conf"
 msg() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
+# drop_include FILE LINE: takes LINE out of FILE, and the blank line
+# install.sh put next to it (after it, above SAVE_CONFIG's block; before it,
+# at the end of a file).
+drop_include() {
+    awk -v line="$2" '
+        function flush() { if (have) print held; have = 0 }
+        pending && $0 == "" { pending = 0; next }
+        pending { if (have && held == "") have = 0; pending = 0 }
+        $0 == line { pending = 1; next }
+        { flush(); held = $0; have = 1 }
+        END { if (pending && have && held == "") have = 0; flush() }' "$1" > "$1.printwarden.tmp"
+    cat "$1.printwarden.tmp" > "$1"
+    rm -f "$1.printwarden.tmp"
+}
+
 [ "$(id -u)" -ne 0 ] || die "run as the user Klipper runs as, not root (sudo is used where needed)"
 
 state=$(curl -s -m 5 "http://127.0.0.1:7125/printer/objects/query?print_stats=state" 2> /dev/null \
@@ -45,18 +60,14 @@ msg "Removing the printwarden.cfg include"
 for cfg in "$PRINTER_CFG" "$PLUGIN_INCLUDES"; do
     [ -f "$cfg" ] && grep -qxF "[include printwarden.cfg]" "$cfg" || continue
     cp "$cfg" "${cfg}.printwarden.bak"
-    # With the empty line install.sh put after it.
-    awk 'skip && $0 == "" { skip = 0; next }
-         { skip = 0 }
-         $0 == "[include printwarden.cfg]" { skip = 1; next }
-         { print }' "${cfg}.printwarden.bak" > "$cfg"
+    drop_include "$cfg" "[include printwarden.cfg]"
 done
 [ -L "${CONFIG_DIR}/printwarden.cfg" ] && rm -f "${CONFIG_DIR}/printwarden.cfg"
 
 msg "Removing the Moonraker update manager entry"
-if [ -f "$MOONRAKER_CONF" ] && grep -q '^\[include printwarden-klipper\.conf\]' "$MOONRAKER_CONF"; then
+if [ -f "$MOONRAKER_CONF" ] && grep -qxF '[include printwarden-klipper.conf]' "$MOONRAKER_CONF"; then
     cp "$MOONRAKER_CONF" "${MOONRAKER_CONF}.printwarden.bak"
-    sed -i '/^\[include printwarden-klipper\.conf\]$/d' "$MOONRAKER_CONF"
+    drop_include "$MOONRAKER_CONF" "[include printwarden-klipper.conf]"
 fi
 rm -f "${CONFIG_DIR}/printwarden-klipper.conf"
 
