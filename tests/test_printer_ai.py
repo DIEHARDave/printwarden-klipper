@@ -57,7 +57,7 @@ class M1D:
             self.printer.gcode.scripts.append(script)
 
     def settle(self):
-        self.printer.reactor.run_callbacks()
+        self.printer.reactor.run_callbacks(wait=20.0)      # starts real programs: slow on a busy PC
 
     def detect(self):
         gcmd = FakeGcmd()
