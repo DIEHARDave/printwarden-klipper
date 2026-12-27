@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 # What to do when the server can't be reached at a print start. Words, not
 # numbers: the setting explains itself in variables.cfg, and a new mode is a
