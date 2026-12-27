@@ -190,6 +190,51 @@ def test_set_off_stops_it(m1d):
     assert m.ran()[-1] == "stop" and not m.pw._ai_on
 
 
+def zmod(tmp_path, monkeypatch, server, mode, installed=True):  # noqa: F811
+    program = tmp_path / "spaghetti-standard"
+    if installed:
+        program.write_text("")
+    monkeypatch.setattr(printwarden, "ZMOD_AI_PROGRAMS", (str(program),))
+    p = FakePrinter(str(tmp_path / "printer.cfg"))
+    p.objects["print_stats"] = Stats()
+    ran = []
+    p.gcode.commands["_SPAGHETTI_DETECTED"] = ran.append
+    pw = printwarden.load_config(FakeConfig(p, {"server": server, "printer_ai": mode}))
+    p.fire("klippy:connect")
+    p.fire("klippy:ready")
+    p.reactor.run_callbacks()
+    Handler.received.clear()
+    return p, pw, ran
+
+
+@pytest.mark.parametrize("mode,paused", [("alert", 0), ("pause", 1)])
+def test_zmod_detector(tmp_path, monkeypatch, server, mode, paused):  # noqa: F811
+    p, pw, ran = zmod(tmp_path, monkeypatch, server, mode)
+    assert pw.get_status()["printer_ai"] == "zmod" and pw._ai_timer is None
+    p.gcode.commands["_SPAGHETTI_DETECTED"](FakeGcmd())
+    p.reactor.run_callbacks()
+    (path, body), = Handler.received
+    assert path == "/api/plugin/printer-ai" and len(ran) == paused
+    assert body["source"] == "zmod" and body["reason"] == "" and body["action"] == mode
+
+
+def test_zmod_undelivered_alert_can_pause(tmp_path, monkeypatch, server):  # noqa: F811
+    p, pw, ran = zmod(tmp_path, monkeypatch, server, "alert")
+    pw.cfg_settings["unreachable"] = "pause"
+    p.gcode.run_script = lambda s: p.gcode.commands[s](FakeGcmd())
+    Handler.status = 500
+    p.gcode.commands["_SPAGHETTI_DETECTED"](FakeGcmd())
+    p.reactor.run_callbacks()
+    assert len(ran) == 1
+
+
+def test_zmod_without_the_detector(tmp_path, monkeypatch, server):  # noqa: F811
+    p, pw, ran = zmod(tmp_path, monkeypatch, server, "alert", installed=False)
+    assert pw.get_status()["printer_ai"] == ""
+    p.gcode.commands["_SPAGHETTI_DETECTED"](FakeGcmd())
+    assert len(ran) == 1
+
+
 def test_other_printers_have_none(tmp_path):
     p = FakePrinter(str(tmp_path / "printer.cfg"))
     pw = printwarden.load_config(FakeConfig(p))

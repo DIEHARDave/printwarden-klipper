@@ -67,6 +67,13 @@ SOVOL_AI_LOG = "/home/sovol/klipper/bed_ai/spaghetti_monitor.log"
 SOVOL_AI_REASON = re.compile(
     r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[AI\]\[ACTION\] confirmed [^:]*: (\w+);", re.M)
 SOVOL_AI_REASON_AGE = 60.0   # an older log line is about another detection
+# Zmod (AD5X, Creator 5): its optional Spaghetti detector runs this macro. It
+# starts and stops with each print by itself, so there is nothing to turn on.
+# Zmod has the macro without the detector too, so look for the program (Klipper
+# runs outside Zmod's chroot).
+ZMOD_AI_MACRO = "_SPAGHETTI_DETECTED"
+ZMOD_AI_PROGRAMS = ("/usr/data/.mod/.zmod/srv/spaghetti/spaghetti-standard",
+                    "/srv/spaghetti/spaghetti-standard")
 # Sovol's [gcode_shell_command] sections. SPAGHETTI_MONITOR ENABLE=1 runs them
 # inside the G-code queue, which stops the nozzle on the part for seconds, so
 # the plugin runs the same commands in a thread.
@@ -151,8 +158,9 @@ class PrintWarden:
         # The server's last detection alert, for the screen (None = nothing to show)
         self.alert = None
         self._alert_id = 0
-        # The printer's own AI detection: "" = none this plugin knows, or "sovol"
+        # The printer's own AI detection: "" = none this plugin knows, "sovol" or "zmod"
         self.printer_ai = ""
+        self._ai_macro = ""
         self._orig_ai = None       # the firmware's macro this plugin wraps
         self._ai_pass = False      # run the firmware's macro as it is, once
         self._ai_commands = {}
@@ -377,14 +385,26 @@ class PrintWarden:
             self.reactor.pause(now + GATE_POLL)
         return box["r"]
 
-    # --- the printer's own AI detection (Sovol M1D) ---
+    # --- the printer's own AI detection (Sovol M1D, Zmod) ---
 
     def _wrap_printer_ai(self):
-        """Wrap the macro Sovol's spaghetti monitor runs, so what it finds also
-        reaches PrintWarden. Sovol's files stay as they are."""
+        """Wrap the macro the printer's own detector runs, so what it finds also
+        reaches PrintWarden. The firmware's files stay as they are."""
         handlers = getattr(self.gcode, "ready_gcode_handlers", {})
-        if self._orig_ai is not None or SOVOL_AI_MACRO not in handlers:
+        if self._orig_ai is not None:
             return
+        if ZMOD_AI_MACRO in handlers and any(os.path.exists(p) for p in ZMOD_AI_PROGRAMS):
+            self._wrap_ai_macro("zmod", ZMOD_AI_MACRO)
+        elif SOVOL_AI_MACRO in handlers:
+            self._wrap_sovol_ai()
+
+    def _wrap_ai_macro(self, kind, macro):
+        self._orig_ai = self.gcode.register_command(macro, None)
+        self.gcode.register_command(macro, self.cmd_printer_ai,
+                                    desc="The printer's own AI saw spaghetti; PrintWarden is told")
+        self.printer_ai, self._ai_macro = kind, macro
+
+    def _wrap_sovol_ai(self):
         commands = {}
         for key, section in SOVOL_AI_COMMANDS.items():
             obj = self.printer.lookup_object("gcode_shell_command " + section, None)
@@ -395,10 +415,7 @@ class PrintWarden:
                 return
             commands[key] = (list(command), float(getattr(obj, "timeout", 10.0)))
         self._ai_commands = commands
-        self._orig_ai = self.gcode.register_command(SOVOL_AI_MACRO, None)
-        self.gcode.register_command(SOVOL_AI_MACRO, self.cmd_printer_ai,
-                                    desc="The printer's own AI saw spaghetti; PrintWarden is told")
-        self.printer_ai = "sovol"
+        self._wrap_ai_macro("sovol", SOVOL_AI_MACRO)
         self._ai_timer = self.reactor.register_timer(
             self._ai_check, self.reactor.monotonic() + PRINTER_AI_POLL)
 
@@ -492,7 +509,10 @@ class PrintWarden:
 
     def _ai_reason(self):
         """Why Sovol's monitor ran the macro (classification_4_of_5 or
-        seg_failed_4_consecutive), from its log: the macro gets no parameters."""
+        seg_failed_4_consecutive), from its log: the macro gets no parameters.
+        Zmod's detector has only one reason."""
+        if self.printer_ai != "sovol":
+            return ""
         try:
             with open(SOVOL_AI_LOG, "rb") as f:
                 f.seek(0, os.SEEK_END)
@@ -543,9 +563,9 @@ class PrintWarden:
         if self.setting("unreachable")[0] == "pause" and self._stats().get("state") == "printing":
             self._ai_pass = True
             try:
-                self.gcode.run_script(SOVOL_AI_MACRO)
+                self.gcode.run_script(self._ai_macro)
             except Exception:
-                logging.exception("printwarden: %s failed", SOVOL_AI_MACRO)
+                logging.exception("printwarden: %s failed", self._ai_macro)
             finally:
                 self._ai_pass = False
             return

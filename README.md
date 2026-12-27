@@ -214,7 +214,7 @@ own `[printwarden]` section. A saved value takes precedence over that.
 `PRINTWARDEN_STATUS` shows the server, whether it answered, and each
 setting with where its value came from.
 
-## The printer's own AI detection (Sovol M1D)
+## The printer's own AI detection (Sovol M1D, Zmod)
 
 The M1D has a spaghetti detection of its own. It pauses the print, but tells
 nobody, starts checking during heat-up, and is turned off after every print.
@@ -232,8 +232,16 @@ the first layer starts (without layer info from the slicer: after 4 minutes of
 extruding), and ignores what it reports before that. It reports at most once per
 print, or once more after a pause.
 
+**Zmod (AD5X, Creator 5):** the same works with Zmod's optional
+[Spaghetti detector](https://github.com/ghzserg/zmod_spaghetti), once you have
+installed it from Zmod's `PLUGINS` and rebooted. The plugin then wraps
+`_SPAGHETTI_DETECTED`. That detector starts and stops with each print by itself
+(`enable` in its `spaghetti.conf`), so the plugin doesn't turn it on. With
+`alert`, Zmod's own pause and notifications are skipped and PrintWarden sends
+the alert.
+
 If the alert can't be delivered, `unreachable` decides: `continue` shows a
-warning in the console, `pause` lets Sovol's macro pause the print.
+warning in the console, `pause` lets the printer's own macro pause the print.
 
 ## Commands
 
@@ -254,8 +262,8 @@ and the server can all read it: `version`, `platform`, `paired`, `server`,
 (`idle`, `checking` or `held`), `gate_message`, `gate_result`,
 `gate_since`, `settings`, `setting_sources`, `screen` (the printer screen
 holding the lease, or empty), `alert` (the last alert for that screen, or
-null) and `printer_ai` (`sovol` when the printer's own AI detection can be
-handled, or empty).
+null) and `printer_ai` (`sovol` or `zmod` when the printer's own AI
+detection can be handled, or empty).
 
 ## HelixScreen
 
