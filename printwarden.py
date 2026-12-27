@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -76,14 +77,62 @@ ZMOD_AI_PROGRAMS = ("/usr/data/.mod/.zmod/srv/spaghetti/spaghetti-standard",
                     "/srv/spaghetti/spaghetti-standard")
 # Sovol's [gcode_shell_command] sections. SPAGHETTI_MONITOR ENABLE=1 runs them
 # inside the G-code queue, which stops the nozzle on the part for seconds, so
-# the plugin runs the same commands in a thread.
-SOVOL_AI_COMMANDS = {"check": "camera_health_check", "start": "spaghetti_monitor_start",
-                     "stop": "spaghetti_monitor_stop"}
-CAMERA_CHECK_OK = (0, 3)     # 3 = camera fine, but its result could not be saved
+# the plugin has its Helper run them. Sovol's camera_health_check is left out:
+# its command always reports success, and it has Klipper save nine variables.
+SOVOL_AI_COMMANDS = {"start": "spaghetti_monitor_start", "stop": "spaghetti_monitor_stop"}
 PRINTER_AI_POLL = 5.0
 PRINTER_AI_RETRY = 60.0      # seconds before trying a failed start again
 PRINTER_AI_TRIES = 3
 PRINTER_AI_EXTRUDE_S = 240.0 # without layer info: this much print_duration (purging counts)
+
+# Klipper must not start programs during a print. On the M1D that froze it for
+# up to 0.8 s: motor steps reached the boards late, and Sovol's firmware logs
+# "Timer too close" and carries on, so X and Y stay out of step for the rest of
+# the print. Programs Klipper starts also inherit its real-time priority. So
+# this small program is started once, with Klipper, and starts the others.
+# One JSON line in: [command, timeout]. One JSON line out: "" or the error.
+HELPER = """
+import json, os, subprocess, sys
+try:
+    os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+    os.setpriority(os.PRIO_PROCESS, 0, 10)
+except (AttributeError, OSError):
+    pass
+for line in iter(sys.stdin.readline, ""):
+    command, timeout = json.loads(line)
+    try:
+        code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=timeout).returncode
+        err = "failed (%d)" % code if code else ""
+    except (OSError, subprocess.SubprocessError) as e:
+        err = str(e)
+    print(json.dumps(err), flush=True)
+"""
+
+
+class Helper:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = subprocess.Popen([sys.executable, "-c", HELPER], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      universal_newlines=True)
+
+    def run(self, command, timeout):
+        """Run a command and wait for it: call this from a thread. "" or the error."""
+        with self._lock:
+            try:
+                self._proc.stdin.write(json.dumps([command, timeout]) + "\n")
+                self._proc.stdin.flush()
+                return json.loads(self._proc.stdout.readline())
+            except (OSError, ValueError):
+                return "the plugin's helper program is not running; restart Klipper"
+
+    def close(self):
+        """It ends when its input does."""
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass
 
 
 def detect_platform():
@@ -164,6 +213,7 @@ class PrintWarden:
         self._orig_ai = None       # the firmware's macro this plugin wraps
         self._ai_pass = False      # run the firmware's macro as it is, once
         self._ai_commands = {}
+        self._ai_helper = None
         self._ai_timer = None
         self._ai_busy = False      # a start is running in its thread
         self._ai_on = False        # this plugin turned it on for this print
@@ -172,6 +222,7 @@ class PrintWarden:
 
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
+        self.printer.register_event_handler("klippy:disconnect", self._handle_disconnect)
         for cmd in ("STATUS", "SET", "PAIR", "UNPAIR", "BED_OK", "CANCEL", "BED_EMPTY", "CHECK"):
             self.gcode.register_command("PRINTWARDEN_" + cmd,
                                         getattr(self, "cmd_PRINTWARDEN_" + cmd),
@@ -414,10 +465,20 @@ class PrintWarden:
                                 " AI detection is left alone", section)
                 return
             commands[key] = (list(command), float(getattr(obj, "timeout", 10.0)))
+        try:
+            self._ai_helper = Helper()
+        except OSError as e:
+            logging.warning("printwarden: could not start the helper program (%s): the"
+                            " printer's own AI detection is left alone", e)
+            return
         self._ai_commands = commands
         self._wrap_ai_macro("sovol", SOVOL_AI_MACRO)
         self._ai_timer = self.reactor.register_timer(
             self._ai_check, self.reactor.monotonic() + PRINTER_AI_POLL)
+
+    def _handle_disconnect(self):
+        if self._ai_helper is not None:
+            self._ai_helper.close()
 
     def _ai_mode(self):
         """The mode in effect: without a server nobody would get an alert, so the
@@ -455,25 +516,18 @@ class PrintWarden:
             self._ai_busy = True
             self._ai_tries += 1
             self._ai_next_try = eventtime + PRINTER_AI_RETRY
-            self._ai_thread(("check", "stop", "start"), self._ai_started)
+            self._ai_thread(("stop", "start"), self._ai_started)
         return eventtime + PRINTER_AI_POLL
 
     def _ai_thread(self, keys, done):
-        """Run Sovol's commands one after the other in a thread, up to the first that
-        fails; done(error) then runs in Klipper."""
+        """Have the helper run Sovol's commands one after the other, up to the first
+        that fails; done(error) then runs in Klipper."""
         def run():
             err = ""
             for key in keys:
-                command, timeout = self._ai_commands[key]
-                try:
-                    code = subprocess.run(command, stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                          timeout=timeout).returncode
-                except (OSError, subprocess.SubprocessError) as e:
-                    err = "%s: %s" % (SOVOL_AI_COMMANDS[key], e)
-                    break
-                if code not in (CAMERA_CHECK_OK if key == "check" else (0,)):
-                    err = "%s failed (%d)" % (SOVOL_AI_COMMANDS[key], code)
+                err = self._ai_helper.run(*self._ai_commands[key])
+                if err:
+                    err = "%s: %s" % (SOVOL_AI_COMMANDS[key], err)
                     break
             self.reactor.register_async_callback(lambda et: done(err))
 
@@ -501,6 +555,8 @@ class PrintWarden:
     def _ai_save_switch(self, on):
         """Sovol's screen shows its switch from this variable."""
         if self.save_variables is None:
+            return
+        if (getattr(self.save_variables, "allVariables", None) or {}).get("spaghetti_detection") is on:
             return
         try:
             self.gcode.run_script("SAVE_VARIABLE VARIABLE=spaghetti_detection VALUE=%s" % on)

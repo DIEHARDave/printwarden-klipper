@@ -28,14 +28,14 @@ class Stats:
 
 
 class M1D:
-    def __init__(self, tmp_path, monkeypatch, server, mode="alert", check=0, options=None):  # noqa: F811
+    def __init__(self, tmp_path, monkeypatch, server, mode="alert", start=0, options=None):  # noqa: F811
         self.log = tmp_path / "ran.txt"
         self.sovol_log = tmp_path / "monitor.log"
         monkeypatch.setattr(printwarden, "SOVOL_AI_LOG", str(self.sovol_log))
         self.printer = p = FakePrinter(str(tmp_path / "printer.cfg"))
         self.stats = p.objects["print_stats"] = Stats()
-        for name, word, code in (("camera_health_check", "check", check),
-                                 ("spaghetti_monitor_start", "start", 0),
+        for name, word, code in (("camera_health_check", "check", 0),
+                                 ("spaghetti_monitor_start", "start", start),
                                  ("spaghetti_monitor_stop", "stop", 0)):
             p.objects["gcode_shell_command " + name] = ShellCommand(self.log, word, code)
         self.sovol = []
@@ -146,7 +146,7 @@ def test_turned_on_once_per_print(m1d):
     m.stats.layer = 1
     m.pw._ai_check(105.0)
     m.settle()
-    assert m.ran() == ["check", "stop", "start"] and m.pw._ai_on
+    assert m.ran() == ["stop", "start"] and m.pw._ai_on
     assert m.printer.gcode.scripts == ["SAVE_VARIABLE VARIABLE=spaghetti_detection VALUE=True"]
     m.pw._ai_check(500.0)
     assert not m.pw._ai_busy
@@ -155,18 +155,18 @@ def test_turned_on_once_per_print(m1d):
     m.stats.state = "printing"
     m.pw._ai_check(510.0)
     m.settle()
-    assert m.ran() == ["check", "stop", "start"] * 2
+    assert m.ran() == ["stop", "start"] * 2
 
 
-def test_bad_camera_is_tried_three_times(m1d):
-    m = m1d(check=2)
+def test_failed_start_is_tried_three_times(m1d):
+    m = m1d(start=2)
     now = 100.0
     for _ in range(5):
         m.pw._ai_check(now)
         if m.pw._ai_busy:
             m.settle()
         now += 61
-    assert m.ran() == ["check"] * 3 and not m.pw._ai_on
+    assert m.ran() == ["stop", "start"] * 3 and not m.pw._ai_on
     assert any("could not be turned on" in r for r in m.printer.gcode.raw)
 
 
@@ -176,7 +176,7 @@ def test_print_ended_while_starting(m1d):
     m.stats.state = "complete"
     m.settle()
     m.settle()
-    assert m.ran() == ["check", "stop", "start", "stop"] and not m.pw._ai_on
+    assert m.ran() == ["stop", "start", "stop"] and not m.pw._ai_on
 
 
 def test_set_off_stops_it(m1d):
@@ -188,6 +188,35 @@ def test_set_off_stops_it(m1d):
     while m.ran()[-1] != "stop" and time.time() < end:
         time.sleep(0.05)
     assert m.ran()[-1] == "stop" and not m.pw._ai_on
+
+
+def test_klipper_starts_no_program_during_a_print(m1d, monkeypatch):
+    m = m1d()
+
+    def refuse(*args, **kw):
+        raise AssertionError("a program was started from Klipper during a print")
+    monkeypatch.setattr(printwarden.subprocess, "Popen", refuse)
+    m.pw._ai_check(100.0)
+    m.settle()
+    assert m.ran() == ["stop", "start"] and m.pw._ai_on
+
+
+def test_switch_is_saved_only_when_it_changes(m1d):
+    m = m1d()
+    m.pw.save_variables = type("Vars", (), {"allVariables": {"spaghetti_detection": True}})()
+    m.pw._ai_save_switch(True)
+    assert m.printer.gcode.scripts == []
+    m.pw._ai_save_switch(False)
+    assert len(m.printer.gcode.scripts) == 1
+
+
+def test_helper_ends_with_klipper(m1d):
+    m = m1d()
+    m.printer.fire("klippy:disconnect")
+    assert m.pw._ai_helper._proc.wait(10) == 0
+    m.pw._ai_check(100.0)
+    m.settle()
+    assert not m.pw._ai_on and not m.pw._ai_busy
 
 
 def zmod(tmp_path, monkeypatch, server, mode, installed=True):  # noqa: F811
