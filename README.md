@@ -12,7 +12,7 @@ plugin covers what can only be done on the printer: running a check at a
 fixed point in a print, before the printer moves, and talking to the server
 while it does.
 
-> **Status: early (0.1.0).** It pairs with the server, keeps its
+> **Status: early.** It pairs with the server, keeps its
 > settings, reports its state and asks the server about the bed before each
 > print: the server compares the camera picture with its pictures of the
 > empty bed. The timelapse checks come next; see the
